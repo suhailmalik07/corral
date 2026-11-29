@@ -1,0 +1,20 @@
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":0,"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":3,"choices":[{"index":0,"delta":{"content":"Hello <|content_th"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":5,"choices":[{"index":0,"delta":{"content":"inking|>world"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":6,"choices":[{"index":0,"delta":{"content":"<|message_model|>"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":9,"choices":[{"index":0,"delta":{"reasoning_content":"<|content_model_end_sampling|>thinking<|end_message|>"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":12,"choices":[{"index":0,"delta":{"content":"The answer is 4.<|end_message|>"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":13,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_6b0c15df81_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"<|content_text|>Paris\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":32,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":24,"completion_tokens":32,"total_tokens":56,"prompt_tokens_details":{"cached_tokens":0},"response_token/s":105.5,"prompt_token/s":595,"prompt_ms":40,"response_ms":303}}
+
+data: {"id":"chatcmpl-6b0c15df81","object":"chat.completion.chunk","created":1795954806,"model":"inkling2-mini","n_tokens":32,"choices":[],"usage":{"prompt_tokens":24,"completion_tokens":32,"total_tokens":56,"prompt_tokens_details":{"cached_tokens":0},"response_token/s":105.5,"prompt_token/s":595,"prompt_ms":40,"response_ms":303}}
+
+data: [DONE]
+

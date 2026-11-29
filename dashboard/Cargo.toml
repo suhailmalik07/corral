@@ -1,0 +1,30 @@
+[package]
+name = "corral-dashboard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Native monitoring dashboard for the local-LLM sidecar (corral / ie-sidecar)"
+license = "MIT"
+
+[lib]
+name = "corral_dashboard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "corral-dashboard"
+path = "src/main.rs"
+
+[dependencies]
+# egui/eframe — immediate-mode UI. eframe 0.37 is the latest stable (rust-version
+# 1.95). Its wgpu renderer and winit (wayland/x11/xkbcommon) backend dlopen the
+# system libraries at runtime, so the missing -devel headers on this box do not
+# affect the build. See README.md for the GPUI decision this replaced.
+eframe = "0.37"
+# Plain HTTP JSON parsing; no derive needed (we parse defensively via Value).
+serde_json = "1"
+# Blocking, dependency-light HTTP client for the data layer. TLS/gzip disabled:
+# the dashboard polls a plain-HTTP loopback endpoint.
+ureq = { version = "3", default-features = false }
+
+[profile.release]
+debug = 1

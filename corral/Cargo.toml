@@ -1,0 +1,25 @@
+[package]
+name = "corral"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "corral — local model corral: engine/config registry, lifecycle supervisor and code-launch helpers for the ie-serve / llama.cpp stack"
+license = "MIT"
+
+[lib]
+name = "corral"
+path = "src/lib.rs"
+
+[[bin]]
+name = "corral"
+path = "src/bin/corral.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+thiserror = "1"
+
+[profile.release]
+debug = 1

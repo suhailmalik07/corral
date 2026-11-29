@@ -539,7 +539,8 @@ async fn rating_task(
                                     // Once calls are buffered, the terminal chunk is ours: the
                                     // upstream's reason would otherwise be followed by a second one
                                     // after validation, and the usage chunk must stay last.
-                                    if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str)
+                                    if let Some(fr) =
+                                        choice.get("finish_reason").and_then(Value::as_str)
                                     {
                                         if fr == "tool_calls" || !calls.is_empty() {
                                             if let Some(obj) = choice.as_object_mut() {

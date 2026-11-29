@@ -1,6 +1,6 @@
 //! ie-sidecar — sits in front of ie-serve and fixes the API layer without touching the engine.
 //!
-//! Ports: clients keep using `:8090`; the engine moves to `:18090` (see model.sh).
+//! Ports: clients keep using `:8090`; the engine moves to `:18090` (see `corral`).
 //! This binary only wires up tracing, the listen address and graceful shutdown; the router,
 //! proxy and rating pipeline live in [`ie_sidecar::app`].
 

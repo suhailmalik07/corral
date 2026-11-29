@@ -1,18 +1,19 @@
-//! egui rendering for the control panel (the reserved footer area).
+//! The left rail: engine/config control, live services, GPU, loaded model and
+//! recent runs.
 //!
 //! Pure view: it mutates [`PanelState`] and returns an optional [`Intent`]; the
 //! caller (ui.rs) maps intents to control-thread commands and metrics-poll
-//! pause/resume. No process spawning and no `unload` ever runs here.
+//! pause/resume. No process spawning and no `unload` ever runs here. The state
+//! machine in [`super::state`] is unchanged; only the skin is new.
 
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Align, Color32, FontId, Layout, Pos2, RichText, Sense, Vec2};
+
+use crate::gpu::GpuStats;
+use crate::theme::{self, T};
 
 use super::state::{ConfigOption, EngineOption, PanelState, Phase, ServiceState};
-
-const GREEN: Color32 = Color32::from_rgb(0x4c, 0xaf, 0x50);
-const AMBER: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
-const RED: Color32 = Color32::from_rgb(0xe5, 0x73, 0x73);
 
 /// What the caller should do after this frame's interaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,87 +23,23 @@ pub enum Intent {
     RefreshOptions,
 }
 
-/// Render the panel. Returns the [`Intent`] to execute, if any.
+/// Render the rail. Returns the [`Intent`] to execute, if any.
 pub fn show(
     state: &mut PanelState,
     control_available: bool,
     notice: &Option<String>,
+    gpu: &GpuStats,
+    model_name: &str,
+    demo: bool,
     ui: &mut egui::Ui,
 ) -> Option<Intent> {
-    let mut intent = None;
-
-    // Row 1: pickers + buttons.
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("engine").weak());
-        engine_picker(state, ui);
-        ui.label(RichText::new("config").weak());
-        config_picker(state, ui);
-        ui.separator();
-
-        if ui
-            .add_enabled(
-                control_available && state.load_enabled(),
-                egui::Button::new("Load"),
-            )
-            .clicked()
-        {
-            if let Some((id, _name)) = state.begin_load() {
-                intent = Some(Intent::Load(id));
-            }
-        }
-        if ui
-            .add_enabled(
-                control_available && state.unload_enabled(),
-                egui::Button::new("Unload"),
-            )
-            .clicked()
-            && state.request_unload() == super::state::UnloadAction::Unload
-        {
-            intent = Some(Intent::Unload);
-        }
-        if ui
-            .add_enabled(control_available, egui::Button::new("Refresh"))
-            .clicked()
-        {
-            intent = Some(Intent::RefreshOptions);
-        }
-    });
-
-    // Row 2: live state.
-    ui.horizontal_wrapped(|ui| {
-        service_label(
-            ui,
-            "engine",
-            &state.live.engine,
-            state.live.engine_pid,
-            state.live.engine_port,
-        );
-        service_label(
-            ui,
-            "sidecar",
-            &state.live.sidecar,
-            state.live.sidecar_pid,
-            state.live.sidecar_port,
-        );
-        service_label(
-            ui,
-            "proxy",
-            &state.live.proxy,
-            state.live.proxy_pid,
-            state.live.proxy_port,
-        );
-    });
-
-    // Row 3: phase / progress / error / notice.
-    phase_line(state, ui);
-    if let Some(n) = notice {
-        ui.label(RichText::new(n).color(RED).small());
-    } else if !control_available {
-        ui.label(RichText::new("engine controls unavailable").weak().small());
-    }
-
-    // Row 4: recent runs.
-    recent_strip(state, ui);
+    let mut intent = egui::ScrollArea::vertical()
+        .id_salt("rail_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            rail_contents(state, control_available, notice, gpu, model_name, demo, ui)
+        })
+        .inner;
 
     // Confirmation modal.
     if state.confirm_unload {
@@ -110,6 +47,90 @@ pub fn show(
             intent = Some(i);
         }
     }
+
+    intent
+}
+
+/// The rail body without the scroll container. Kept separate so a headless test
+/// can measure its intrinsic height (regression: a vertical `with_layout` used
+/// to absorb the whole available height).
+fn rail_contents(
+    state: &mut PanelState,
+    control_available: bool,
+    notice: &Option<String>,
+    gpu: &GpuStats,
+    model_name: &str,
+    demo: bool,
+    ui: &mut egui::Ui,
+) -> Option<Intent> {
+    let mut intent = None;
+    ui.set_width(ui.available_width().max(80.0));
+    // The rail is dense by design; the explicit section gaps below provide the
+    // breathing room, so keep the implicit widget spacing tight.
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    rail_section(ui, "Stack", demo, true);
+
+    ui.label(theme::section_label("engine"));
+    ui.add_space(theme::S1);
+    engine_picker(state, ui);
+    ui.add_space(theme::S2);
+
+    ui.label(theme::section_label("config"));
+    ui.add_space(theme::S1);
+    config_picker(state, ui);
+    ui.add_space(theme::S3);
+
+    let width = ui.available_width();
+    let load_enabled = control_available && state.load_enabled();
+    if theme::primary_button(ui, "Load", load_enabled, width).clicked() {
+        if let Some((id, _name)) = state.begin_load() {
+            intent = Some(Intent::Load(id));
+        }
+    }
+    ui.add_space(theme::S2);
+
+    let unload_enabled = control_available && state.unload_enabled();
+    let ready = matches!(state.phase, Phase::Ready { .. });
+    if theme::outline_button(ui, "Unload", unload_enabled, ready, width).clicked()
+        && state.request_unload() == super::state::UnloadAction::Unload
+    {
+        intent = Some(Intent::Unload);
+    }
+
+    ui.add_space(theme::S1);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 30.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            if theme::ghost_button(ui, "refresh options", control_available).clicked() {
+                intent = Some(Intent::RefreshOptions);
+            }
+        },
+    );
+
+    ui.add_space(theme::S3);
+    phase_line(state, ui);
+    if let Some(n) = notice {
+        ui.add_space(theme::S1);
+        ui.add(egui::Label::new(RichText::new(n).color(T.err).size(theme::FONT_SECTION)).wrap());
+    } else if !control_available {
+        ui.add_space(theme::S1);
+        ui.label(
+            RichText::new("engine controls unavailable")
+                .color(T.muted)
+                .size(theme::FONT_SECTION),
+        );
+    }
+
+    ui.add_space(theme::S3);
+    service_row(ui, "engine", &state.live.engine, state.live.engine_pid);
+    service_row(ui, "sidecar", &state.live.sidecar, state.live.sidecar_pid);
+    service_row(ui, "proxy", &state.live.proxy, state.live.proxy_pid);
+
+    gpu_section(ui, gpu, demo);
+    model_section(ui, state, model_name, demo);
+    recent_runs(ui, state);
 
     intent
 }
@@ -123,8 +144,8 @@ fn engine_picker(state: &mut PanelState, ui: &mut egui::Ui) {
         .map(engine_label)
         .unwrap_or_else(|| "—".to_string());
     egui::ComboBox::from_id_salt("engine")
-        .selected_text(text)
-        .width(200.0)
+        .selected_text(RichText::new(fit(&text, 26)).size(theme::FONT_BODY))
+        .width(ui.available_width())
         .show_ui(ui, |ui| {
             ui.selectable_value(&mut sel, None, "—");
             for e in &engines {
@@ -145,8 +166,8 @@ fn config_picker(state: &mut PanelState, ui: &mut egui::Ui) {
         .map(config_label)
         .unwrap_or_else(|| "—".to_string());
     egui::ComboBox::from_id_salt("config")
-        .selected_text(text)
-        .width(320.0)
+        .selected_text(RichText::new(fit(&text, 26)).size(theme::FONT_BODY))
+        .width(ui.available_width())
         .show_ui(ui, |ui| {
             ui.selectable_value(&mut sel, None, "—");
             for c in &configs {
@@ -171,99 +192,283 @@ fn config_label(c: &ConfigOption) -> String {
         .ctx
         .map(|x| format!("{x} ctx"))
         .unwrap_or_else(|| "default ctx".to_string());
-    format!("{} — engine #{}, {}", c.name, c.engine_id, ctx)
+    format!("{} · {}", c.name, ctx)
 }
 
-fn service_label(
-    ui: &mut egui::Ui,
-    name: &str,
-    st: &ServiceState,
-    pid: Option<u32>,
-    port: Option<u16>,
-) {
-    let color = service_color(*st);
+fn service_row(ui: &mut egui::Ui, name: &str, st: &ServiceState, pid: Option<u32>) {
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+    let p = ui.painter();
+    let color = match st {
+        ServiceState::Up => T.ok,
+        ServiceState::External => T.warn,
+        ServiceState::Down => T.muted,
+    };
+    let label = st.label();
+    theme::dot(p, Pos2::new(rect.left() + 5.0, rect.center().y), 3.5, color);
+    p.text(
+        Pos2::new(rect.left() + 15.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(theme::FONT_BODY),
+        T.text,
+    );
+    if let Some(pid) = pid {
+        p.text(
+            Pos2::new(
+                rect.left() + 15.0 + name.len() as f32 * 6.6 + 6.0,
+                rect.center().y,
+            ),
+            egui::Align2::LEFT_CENTER,
+            pid.to_string(),
+            FontId::monospace(theme::FONT_LOG),
+            T.muted,
+        );
+    }
+    p.text(
+        Pos2::new(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        label,
+        FontId::proportional(theme::FONT_SECTION),
+        color,
+    );
+}
+
+fn rail_section(ui: &mut egui::Ui, label: &str, demo: bool, first: bool) {
+    if !first {
+        ui.add_space(theme::S6);
+    }
+    let resp = ui.label(theme::rail_label(label));
+    if demo {
+        // Painted inline so the tag cannot add a row and push sections down.
+        let tag = egui::Rect::from_min_size(
+            Pos2::new(resp.rect.right() + 6.0, resp.rect.center().y - 8.0),
+            Vec2::new(30.0, 16.0),
+        );
+        theme::paint_tag(ui.painter(), tag, "live");
+    }
+    ui.add_space(theme::S2);
+}
+
+fn gpu_section(ui: &mut egui::Ui, gpu: &GpuStats, demo: bool) {
+    rail_section(ui, "GPU", demo, false);
+    if gpu.is_empty() {
+        ui.label(
+            RichText::new("no GPU data")
+                .color(T.muted)
+                .size(theme::FONT_SECTION),
+        );
+        return;
+    }
     ui.horizontal(|ui| {
-        ui.colored_label(color, name);
-        ui.colored_label(color, st.label());
-        if let Some(pid) = pid {
-            ui.label(RichText::new(format!("pid {pid}")).monospace().small());
-        }
-        if let Some(port) = port {
-            ui.label(RichText::new(format!(":{port}")).monospace().small());
-        }
-        ui.separator();
+        ui.label(theme::section_label("vram"));
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 18.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.label(theme::mono(gpu.vram_label()));
+            },
+        );
+    });
+    ui.add_space(theme::S1);
+    let color = match gpu.vram_frac() {
+        Some(f) if f >= 0.92 => T.err,
+        Some(f) if f >= 0.80 => T.warn,
+        Some(_) => T.ok,
+        None => T.muted,
+    };
+    theme::meter(ui, gpu.vram_frac(), color, 6.0);
+    ui.add_space(theme::S2);
+    ui.horizontal(|ui| {
+        let _ = theme::pill(ui, gpu.temp_label(), T.muted, T.inset, Some(T.border));
+        let _ = theme::pill(ui, gpu.power_label(), T.muted, T.inset, Some(T.border));
     });
 }
 
-fn service_color(st: ServiceState) -> Color32 {
-    match st {
-        ServiceState::Up => GREEN,
-        ServiceState::External => AMBER,
-        ServiceState::Down => Color32::from_gray(0x88),
+fn model_section(ui: &mut egui::Ui, state: &PanelState, model_name: &str, demo: bool) {
+    rail_section(ui, "Model", demo, false);
+    // Prefer the running/loading config for ctx; fall back to the selection.
+    let config_id = match &state.phase {
+        Phase::Loading { config_id, .. } | Phase::Ready { config_id, .. } => Some(*config_id),
+        _ => state.selected_config,
+    };
+    let ctx = config_id
+        .and_then(|id| state.configs.iter().find(|c| c.id == id))
+        .and_then(|c| c.ctx);
+    let loaded = state.running_name().unwrap_or_else(|| "—".to_string());
+    let port = state
+        .live
+        .engine_port
+        .map(|p| format!(":{p}"))
+        .unwrap_or_else(|| "—".to_string());
+    let engine_name = state
+        .live
+        .engine_name
+        .clone()
+        .unwrap_or_else(|| "—".to_string());
+    kv_row(ui, "model", model_name);
+    kv_row(ui, "engine", &engine_name);
+    kv_row(
+        ui,
+        "ctx",
+        &ctx.map(|c| c.to_string())
+            .unwrap_or_else(|| "—".to_string()),
+    );
+    kv_row(ui, "port", &port);
+    kv_row(ui, "loaded", &loaded);
+}
+
+fn recent_runs(ui: &mut egui::Ui, state: &PanelState) {
+    theme::section_header(ui, "Recent runs");
+    if state.recent.is_empty() {
+        ui.label(
+            RichText::new("no runs yet")
+                .color(T.muted)
+                .size(theme::FONT_SECTION),
+        );
+        return;
     }
+    for r in state.recent.iter().take(4) {
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(80.0), 24.0),
+            Sense::hover(),
+        );
+        let p = ui.painter();
+        p.text(
+            Pos2::new(rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            fmt_hm(r.started_at),
+            FontId::monospace(theme::FONT_LOG),
+            T.muted,
+        );
+        p.text(
+            Pos2::new(rect.left() + 48.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &r.kind,
+            FontId::proportional(theme::FONT_SECTION),
+            T.muted,
+        );
+        p.text(
+            Pos2::new(rect.right(), rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            &r.status,
+            FontId::proportional(theme::FONT_SECTION),
+            run_status_color(&r.status),
+        );
+    }
+}
+
+/// Label left (11px faint), value right (mono 12).
+fn kv_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(80.0), 22.0),
+        Sense::hover(),
+    );
+    let p = ui.painter();
+    p.text(
+        Pos2::new(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(theme::FONT_LABEL),
+        T.muted,
+    );
+    p.text(
+        Pos2::new(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        fit(value, 22),
+        FontId::monospace(theme::FONT_MONO),
+        T.text,
+    );
 }
 
 fn phase_line(state: &PanelState, ui: &mut egui::Ui) {
     match &state.phase {
         Phase::Idle => {
-            ui.label(RichText::new("idle").weak().small());
+            ui.label(
+                RichText::new("Idle")
+                    .color(T.muted)
+                    .size(theme::FONT_SECTION),
+            );
         }
         Phase::Loading { name, since, .. } => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(format!("loading — starting {name}…")).strong());
-                ui.label(RichText::new(format!("{} elapsed", fmt_elapsed(since.elapsed()))).weak());
+                ui.label(
+                    RichText::new(format!("Loading {}", fit(name, 18)))
+                        .color(T.text)
+                        .strong()
+                        .size(theme::FONT_SECTION),
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 20.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(fmt_elapsed(since.elapsed()))
+                                .color(T.muted)
+                                .size(theme::FONT_SECTION),
+                        );
+                    },
+                );
             });
         }
         Phase::Unloading => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("unloading…").strong());
+                ui.label(
+                    RichText::new("Unloading…")
+                        .color(T.text)
+                        .strong()
+                        .size(theme::FONT_SECTION),
+                );
             });
         }
         Phase::Ready { name, .. } => {
             ui.horizontal(|ui| {
-                ui.colored_label(GREEN, "ready");
-                ui.label(RichText::new(name).strong());
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                theme::dot(ui.painter(), rect.center(), 3.5, T.ok);
+                ui.label(
+                    RichText::new("Ready")
+                        .color(T.ok)
+                        .strong()
+                        .size(theme::FONT_SECTION),
+                );
+                ui.label(
+                    RichText::new(fit(name, 20))
+                        .color(T.muted)
+                        .size(theme::FONT_SECTION),
+                );
             });
         }
         Phase::Error { message } => {
             let (headline, tail) = split_log(message);
-            ui.label(RichText::new(headline).color(RED).strong());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(headline)
+                        .color(T.err)
+                        .strong()
+                        .size(theme::FONT_SECTION),
+                )
+                .wrap(),
+            );
             if let Some(tail) = tail {
-                egui::ScrollArea::vertical()
-                    .id_salt("error_log")
-                    .max_height(120.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(tail).monospace().small());
-                    });
+                ui.add_space(theme::S1);
+                theme::inset_block(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("error_log")
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(tail)
+                                    .monospace()
+                                    .size(theme::FONT_LOG)
+                                    .color(T.muted),
+                            );
+                        });
+                });
             }
         }
     }
-}
-
-fn recent_strip(state: &PanelState, ui: &mut egui::Ui) {
-    if state.recent.is_empty() {
-        return;
-    }
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("recent:").small().weak());
-        for r in &state.recent {
-            ui.label(
-                RichText::new(format!(
-                    "cfg#{} {} {} {}",
-                    r.config_id,
-                    r.kind,
-                    r.status,
-                    fmt_hms(r.started_at)
-                ))
-                .small()
-                .monospace(),
-            );
-            ui.separator();
-        }
-    });
 }
 
 fn unload_modal(state: &mut PanelState, ui: &mut egui::Ui) -> Option<Intent> {
@@ -274,14 +479,16 @@ fn unload_modal(state: &mut PanelState, ui: &mut egui::Ui) -> Option<Intent> {
     let mut do_unload = false;
     let mut cancel = false;
     let resp = egui::Modal::new(egui::Id::unique("unload_confirm")).show(&ctx, |ui| {
-        ui.heading(format!("Unload {name}?"));
-        ui.label("This frees VRAM.");
-        ui.add_space(8.0);
+        ui.set_width(360.0);
+        ui.label(theme::heading(format!("Unload {name}?")));
+        ui.add_space(theme::S2);
+        ui.label(theme::body_muted("This frees VRAM."));
+        ui.add_space(theme::S6);
         ui.horizontal(|ui| {
-            if ui.button("Yes").clicked() {
+            if theme::primary_button(ui, "Unload", true, 120.0).clicked() {
                 do_unload = true;
             }
-            if ui.button("Cancel").clicked() {
+            if theme::ghost_button(ui, "Cancel", true).clicked() {
                 cancel = true;
             }
         });
@@ -311,6 +518,30 @@ fn split_log(message: &str) -> (&str, Option<&str>) {
     }
 }
 
+fn run_status_color(status: &str) -> Color32 {
+    let s = status.to_ascii_lowercase();
+    if s.contains("ready") || s.contains("ok") || s.contains("success") {
+        T.ok
+    } else if s.contains("fail") || s.contains("error") || s.contains("crash") {
+        T.err
+    } else if s.contains("stop") || s.contains("down") {
+        T.muted
+    } else {
+        T.warn
+    }
+}
+
+/// Shorten a string to `max` chars with an ellipsis, on a char boundary.
+fn fit(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn fmt_elapsed(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 {
@@ -322,19 +553,87 @@ fn fmt_elapsed(d: Duration) -> String {
     }
 }
 
-fn fmt_hms(unix: i64) -> String {
+fn fmt_hm(unix: i64) -> String {
     let secs = unix.rem_euclid(86400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
+    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::state::RecentRun;
+
+    fn measure_rail(available_h: f32) -> f32 {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut state = PanelState::new();
+        state.apply_options(
+            vec![EngineOption {
+                id: 10,
+                name: "ie-serve".into(),
+                missing: false,
+            }],
+            vec![ConfigOption {
+                id: 1,
+                name: "inkling-200k".into(),
+                engine_id: 10,
+                ctx: Some(204_800),
+            }],
+        );
+        state.select_config(Some(1));
+        state.live.engine = ServiceState::Up;
+        state.live.engine_pid = Some(1234);
+        state.live.engine_port = Some(18090);
+        state.recent = (0..4)
+            .map(|i| RecentRun {
+                config_id: 1,
+                kind: "engine".into(),
+                status: "ready".into(),
+                started_at: 1_700_000_000 + i,
+            })
+            .collect();
+        let gpu = GpuStats {
+            card: Some("card1".into()),
+            vram_used: Some(10 * 1024 * 1024 * 1024),
+            vram_total: Some(16 * 1024 * 1024 * 1024),
+            temp_c: Some(62.0),
+            power_w: Some(181.0),
+        };
+        let mut height = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(224.0, available_h),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            ui.set_width(224.0);
+            let top = ui.min_rect().top();
+            let _ = rail_contents(&mut state, true, &None, &gpu, "inkling2-mini", false, ui);
+            height = ui.min_rect().bottom() - top;
+        });
+        out.drop_without_applying_deltas();
+        height
+    }
+
+    #[test]
+    fn rail_content_height_does_not_track_the_window_height() {
+        // Regression: a vertical `with_layout(right_to_left, Align::Center)`
+        // after Unload consumed the remaining height and pushed every section
+        // below the fold. The intrinsic rail height must be stable (and small)
+        // regardless of how tall the rail is.
+        let tall = measure_rail(900.0);
+        let taller = measure_rail(1400.0);
+        assert!(
+            tall < 930.0,
+            "rail content was {tall}px tall in a 900px rail (with_layout trap?)"
+        );
+        assert!(
+            (taller - tall).abs() < 40.0,
+            "rail content height tracked the window: {tall}px at 900, {taller}px at 1400"
+        );
+    }
 
     #[test]
     fn split_log_separates_tail() {
@@ -359,8 +658,15 @@ mod tests {
     }
 
     #[test]
-    fn fmt_hms_utc() {
-        assert_eq!(fmt_hms(0), "00:00:00");
-        assert_eq!(fmt_hms(3_723), "01:02:03");
+    fn fmt_hm_utc() {
+        assert_eq!(fmt_hm(0), "00:00");
+        assert_eq!(fmt_hm(3_723), "01:02");
+    }
+
+    #[test]
+    fn fit_is_char_safe() {
+        assert_eq!(fit("short", 8), "short");
+        assert_eq!(fit("0123456789", 6), "01234…");
+        assert_eq!(fit("héllo", 3), "hé…");
     }
 }

@@ -43,8 +43,13 @@ pub struct Demo {
     base_url: String,
     model_id: String,
     started: Instant,
+    /// Minute-bucketed wall clock used for synthetic request timestamps. Fixed
+    /// for the demo's lifetime so identical seeds produce identical records.
+    epoch_base_ms: u64,
     rng: u64,
     seq: u64,
+    /// Smoothed instantaneous tok/s used for the sparkline/KPI tail.
+    smoothed_tps: f64,
 
     // Cumulative counters (mirror the sidecar metrics).
     requests_total: u64,
@@ -71,13 +76,15 @@ pub struct Demo {
 
 impl Demo {
     pub fn new(base_url: &str) -> Self {
-        Demo {
+        let mut demo = Demo {
             base_url: base_url.trim_end_matches('/').to_string(),
             model_id: "Qwen2.5-7B-Instruct".to_string(),
             started: Instant::now(),
+            epoch_base_ms: now_ms() / 60_000 * 60_000,
             // Fixed seed → deterministic sequence.
             rng: 0x9E3779B97F4A7C15,
             seq: 0,
+            smoothed_tps: 104.0,
             requests_total: 0,
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -94,6 +101,76 @@ impl Demo {
             history: History::new(SPARKLINE_CAPACITY),
             finalization_window: VecDeque::with_capacity(RATE_WINDOW_STEPS),
             in_flight: None,
+        };
+        demo.seed();
+        demo
+    }
+
+    /// Start the demo as a session that has already been running: a full
+    /// 120-sample history (so the chart spans the real poll window), a few
+    /// finished requests and plausible non-zero means. Without this the first
+    /// screenshot showed `0.0 tok/s` and a `last 60s` caption over 7 samples.
+    fn seed(&mut self) {
+        // Full tok/s history: ramp 62 → 104 with a gentle wave, deterministic
+        // jitter and a few spikes.
+        let cap = SPARKLINE_CAPACITY;
+        for i in 0..cap {
+            let t = i as f64;
+            let ramp = 62.0 + 42.0 * t / (cap - 1) as f64;
+            let wave = 7.0 * (t * 0.28).sin();
+            let noise = ((i * 37) % 9) as f64 - 4.0;
+            // One modest late spike (≈ -6s) plus two earlier ones; no zeros.
+            let spike = if i == 111 {
+                42.0
+            } else if i == 34 || i == 76 {
+                22.0
+            } else {
+                0.0
+            };
+            self.history.push((ramp + wave + noise + spike).max(2.0));
+        }
+
+        // ~8 finalisations per minute, so requests/min is non-zero immediately.
+        for i in 0..RATE_WINDOW_STEPS {
+            self.finalization_window
+                .push_back(if i % 14 == 0 { 1 } else { 0 });
+        }
+
+        self.requests_total = 6;
+        self.prompt_tokens = 2_520;
+        self.completion_tokens = 1_380;
+        self.reasoning_tokens = 320;
+        self.stripped = 27;
+        self.retries = 3;
+        self.ttft_sum = 240.0 * 6.0;
+        self.ttft_count = 6;
+        self.decode_sum = 104.0 * 6.0;
+        self.decode_count = 6;
+        self.ms_sum = 3_000.0 * 6.0;
+        self.ms_count = 6;
+
+        // Timestamps are bucketed to the current minute so two demo instances
+        // built back-to-back (the determinism test) see identical records.
+        let base = self.epoch_base_ms;
+        for i in 0..5u64 {
+            let status = if i == 3 { "429" } else { "200" };
+            self.recent.push_back(RequestRecord {
+                id: format!("ie-demo-seed-{i}"),
+                client: CLIENTS[(i as usize) % CLIENTS.len()].to_string(),
+                model: self.model_id.clone(),
+                path: PATHS[(i as usize) % PATHS.len()].to_string(),
+                stream: i != 3,
+                status: status.to_string(),
+                ms: 2_400.0 + i as f64 * 350.0,
+                ttft_ms: 180.0 + i as f64 * 25.0,
+                decode_tps: 108.0 - i as f64 * 6.0,
+                prompt_tokens: 300 + i * 60,
+                completion_tokens: 180 + i * 20,
+                reasoning_tokens: 60,
+                retries: 0,
+                stripped: if i == 2 { 2 } else { 0 },
+                at_ms: base.saturating_sub((i + 1) * 9_000),
+            });
         }
     }
 
@@ -111,7 +188,7 @@ impl Demo {
             }
         }
         if self.in_flight.is_none() {
-            self.start_request();
+            self.start_request(poll_count);
         }
 
         // 2. Advance the in-flight generation by a random token burst.
@@ -123,6 +200,9 @@ impl Demo {
         self.completion_tokens += tok_added;
 
         let instant_tps = tok_added as f64 / STEP_SECS;
+        // Smooth the instantaneous burst rate so the demo curve and the KPI do
+        // not flicker between 0 and 140 every few samples.
+        self.smoothed_tps = self.smoothed_tps * 0.72 + instant_tps * 0.28;
 
         // 3. Rolling requests/min: count finalizations per step.
         self.finalization_window
@@ -141,7 +221,7 @@ impl Demo {
             Some(n as f64 / secs * 60.0)
         };
 
-        self.history.push(instant_tps);
+        self.history.push(self.smoothed_tps);
 
         Snapshot {
             base_url: self.base_url.clone(),
@@ -152,7 +232,7 @@ impl Demo {
             totals: self.totals(),
             rates: Rates {
                 requests_per_min,
-                completion_tps: Some(instant_tps),
+                completion_tps: Some(self.smoothed_tps),
             },
             ttft_p50_ms: p50_ms(&recent),
             ttft_last_ms: recent.first().map(|r| r.ttft_ms),
@@ -178,7 +258,7 @@ impl Demo {
         }
     }
 
-    fn start_request(&mut self) {
+    fn start_request(&mut self, poll_count: u64) {
         self.seq += 1;
         let prompt = self.range(100, 2048);
         let reasoning = if self.rand() < 0.5 {
@@ -204,7 +284,10 @@ impl Demo {
             steps: 0,
             target_steps: self.range(2, 12),
             status,
-            started_at_ms: now_ms(),
+            started_at_ms: self.epoch_base_ms
+                + poll_count
+                    .saturating_mul(STEP_SECS as u64 * 1000)
+                    .min(59_000),
         });
     }
 
@@ -254,12 +337,14 @@ impl Demo {
         }
     }
 
-    /// A random token burst: idle ~15% of the time, otherwise 0..=90 tokens.
+    /// A random token burst: mostly 38–58 tokens per 500ms step (~76–116
+    /// tok/s), with an occasional 60–72 token burst. No idle zeros: the demo
+    /// should look like a healthy stream, not a stalled one.
     fn burst(&mut self) -> u64 {
-        if self.rand() < 0.15 {
-            0
+        if self.rand() < 0.06 {
+            self.range(60, 72)
         } else {
-            self.range(1, 90)
+            self.range(38, 58)
         }
     }
 
@@ -308,6 +393,29 @@ mod tests {
         assert_eq!(snap.model_id.as_deref(), Some("Qwen2.5-7B-Instruct"));
         assert_eq!(snap.poll_count, 1);
         assert!(snap.error.is_none());
+    }
+
+    #[test]
+    fn demo_starts_with_a_full_realistic_history() {
+        let mut d = Demo::new("http://127.0.0.1:8090");
+        let snap = d.next(1);
+        assert_eq!(snap.sparkline.len(), SPARKLINE_CAPACITY);
+        assert!(snap.sparkline.iter().all(|v| v.is_finite() && *v >= 0.0));
+        let mean = snap.totals.decode_tps_mean.expect("seeded decode mean");
+        assert!(mean > 80.0, "demo decode mean was {mean}");
+        assert!(snap.rates.requests_per_min.unwrap_or(0.0) > 0.0);
+        assert!(snap.totals.requests > 0);
+        assert_eq!(snap.requests.len(), 5);
+        assert_eq!(snap.totals.stripped_tags, 27);
+        let tail = &snap.sparkline[snap.sparkline.len() - 12..];
+        assert!(
+            tail.iter().all(|v| *v > 0.0),
+            "tail had a zero dip: {tail:?}"
+        );
+        assert!(
+            tail.iter().copied().fold(0.0, f64::max) >= 130.0,
+            "expected the late spike in {tail:?}"
+        );
     }
 
     #[test]

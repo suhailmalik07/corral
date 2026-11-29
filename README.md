@@ -67,6 +67,25 @@ cd dashboard && cargo run          # live, polls :8090 every 500 ms
 cd dashboard && cargo run -- --demo
 ```
 
+![Overview, light](docs/screenshots/overview-light.png)
+![Overview, dark](docs/screenshots/overview-dark.png)
+
+Native `egui` window with a light/dark/system theme (`t` cycles, or
+`--theme light|dark|system`):
+
+- **Overview** — requests, output tok/s, TTFT and reasoning share with trend
+  sparklines; throughput chart (decode tok/s + req/min) with hover crosshair;
+  a guard banner whenever control tokens were stripped; the five newest
+  requests.
+- **Requests** — search, status filters, sortable columns, and a detail drawer
+  with `Copy id`.
+- **Logs** — live tail of the engine / sidecar / proxy log, with follow.
+- **Left rail** — engine and config pickers, `Load`/`Unload` (with a
+  confirmation before freeing VRAM), service state, VRAM/temp/power, model and
+  recent runs.
+
+![Requests](docs/screenshots/requests-light.png)
+
 ## Database
 
 `~/.local/share/corral/corral.db` (override with `CORRAL_DB`), WAL, versioned

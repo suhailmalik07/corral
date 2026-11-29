@@ -6,6 +6,8 @@
 //! the store, so nothing here is shared across threads: the store lives inside
 //! this thread only.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -20,10 +22,17 @@ use super::state::{ConfigOption, EngineOption, LiveState, RecentRun, ServiceStat
 /// Commands the UI sends to the control thread.
 #[derive(Debug, Clone)]
 pub enum Cmd {
-    Load { config_id: i64 },
+    Load {
+        config_id: i64,
+    },
     Unload,
     RefreshOptions,
     RefreshStatus,
+    /// Read the tail of the active run's log for one service.
+    TailLogs {
+        kind: String,
+        lines: usize,
+    },
 }
 
 /// Events the control thread sends back to the UI.
@@ -49,6 +58,14 @@ pub enum Event {
     Unloaded,
     Error {
         message: String,
+    },
+    /// Result of [`Cmd::TailLogs`]. `path` is `None` when no run is active for
+    /// that service; `error` is set when the file could not be read.
+    LogTail {
+        kind: String,
+        path: Option<String>,
+        text: String,
+        error: Option<String>,
     },
 }
 
@@ -113,6 +130,14 @@ impl ControlHandle {
 
     pub fn refresh_status(&self) {
         let _ = self.tx.send(Cmd::RefreshStatus);
+    }
+
+    /// Ask the control thread for the last `lines` lines of `kind`'s log.
+    pub fn tail_logs(&self, kind: &str, lines: usize) {
+        let _ = self.tx.send(Cmd::TailLogs {
+            kind: kind.to_string(),
+            lines,
+        });
     }
 }
 
@@ -201,6 +226,15 @@ pub fn run_loop<A: Actions>(
                     });
                 }
                 last_status = Instant::now();
+            }
+            Ok(Cmd::TailLogs { kind, lines }) => {
+                let (path, text, error) = tail_active(store, &kind, lines);
+                let _ = event_tx.send(Event::LogTail {
+                    kind,
+                    path,
+                    text,
+                    error,
+                });
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -318,6 +352,61 @@ fn program_exists(program: &str) -> bool {
             .map(|p| std::env::split_paths(&p).any(|dir| dir.join(program).is_file()))
             .unwrap_or(false)
     }
+}
+
+/// Maximum bytes read from a log tail in one request. Bounded so a runaway
+/// engine log never turns into a huge allocation on the control thread.
+const TAIL_MAX_BYTES: u64 = 256 * 1024;
+
+/// Look up the active run for `kind` and read its tail. Never blocks the UI:
+/// this runs on the control thread and the file read is byte-capped + deadline
+/// checked.
+fn tail_active(
+    store: &Store,
+    kind: &str,
+    lines: usize,
+) -> (Option<String>, String, Option<String>) {
+    let run = match store.active_run_by_kind(kind) {
+        Ok(Some(run)) => run,
+        Ok(None) => return (None, String::new(), None),
+        Err(e) => return (None, String::new(), Some(e.to_string())),
+    };
+    let Some(path) = run.log_path else {
+        return (None, String::new(), None);
+    };
+    let lines = lines.clamp(1, 2_000);
+    match tail_text(Path::new(&path), lines, Duration::from_millis(250)) {
+        Ok(text) => (Some(path), text, None),
+        Err(e) => (Some(path), String::new(), Some(e)),
+    }
+}
+
+/// Read at most [`TAIL_MAX_BYTES`] from the end of `path` and return the last
+/// `lines` lines. Returns `Err` if the deadline expires after the read.
+fn tail_text(path: &Path, lines: usize, budget: Duration) -> Result<String, String> {
+    let deadline = Instant::now() + budget;
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    let start = len.saturating_sub(TAIL_MAX_BYTES);
+    let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("cannot seek {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(TAIL_MAX_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if Instant::now() > deadline {
+        return Err("log tail timed out".to_string());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines_vec: Vec<&str> = text.lines().collect();
+    // A mid-line seek leaves a partial first line; drop it.
+    if start > 0 && !lines_vec.is_empty() {
+        lines_vec.remove(0);
+    }
+    let from = lines_vec.len().saturating_sub(lines);
+    Ok(lines_vec[from..].join("\n"))
 }
 
 #[cfg(test)]
@@ -513,5 +602,23 @@ mod tests {
         assert!(!program_exists("/no/such/program-xyz"));
         assert!(program_exists("sh"), "resolvable via PATH");
         assert!(!program_exists("definitely-not-a-real-binary-xyz"));
+    }
+
+    #[test]
+    fn tail_text_returns_the_last_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "corral-tail-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, "one\ntwo\nthree\nfour\n").expect("write log");
+        let tail = tail_text(&path, 2, Duration::from_secs(1)).expect("tail");
+        assert_eq!(tail, "three\nfour");
+        let missing = tail_text(Path::new("/no/such/corral.log"), 2, Duration::from_secs(1));
+        assert!(missing.is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

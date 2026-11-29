@@ -53,6 +53,9 @@ pub fn config(name: &str, engine_id: i64, model_path: &str, port: u16) -> Config
         port,
         extra_args: Vec::new(),
         env: BTreeMap::new(),
+        arg_template: None,
+        workdir: None,
+        proxy_effort: None,
         created_at: 0,
         updated_at: 0,
     }

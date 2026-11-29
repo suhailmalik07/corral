@@ -3,6 +3,8 @@
 //! The process is launched in its own session/process group (`setsid`) with core
 //! dumps disabled (`RLIMIT_CORE` 0, so a GPU crash does not write a ~15 GB
 //! `gpucore.<pid>` file). stdout/stderr are redirected to a per-run log file.
+//! All of those primitives live in [`crate::proc`] and are shared with the
+//! service supervisors (sidecar + proxy).
 //!
 //! # Safety (process identity)
 //!
@@ -11,28 +13,20 @@
 //! (`start_ticks`). A process "matches" a run only when the current ticks equal
 //! the recorded ones; if a pid has been recycled (or the process has become a
 //! zombie), the run is treated as not-running and is never signalled.
-//!
-//! The few `unsafe` blocks are the unavoidable `libc` process/signal calls:
-//! `setsid`/`setrlimit` in the spawn `pre_exec`, and `kill`/`killpg`/`waitpid`
-//! for status and teardown. Each is a direct, memory-safe syscall wrapper with
-//! a `// SAFETY:` note; no other unsafe exists in the crate.
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::error::ControlError;
 use crate::now_unix;
-use crate::store::{Config, Engine, Run, Store, RUN_FAILED, RUN_READY, RUN_STARTING, RUN_STOPPED};
+use crate::proc;
+use crate::store::{
+    Config, Engine, Run, Store, RUN_FAILED, RUN_KIND_ENGINE, RUN_READY, RUN_STARTING, RUN_STOPPED,
+};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(240);
 const UNLOAD_GRACE: Duration = Duration::from_secs(20);
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
-const HEALTH_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A snapshot of what is (or is not) running, for the dashboard.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -60,26 +54,27 @@ struct HealthTarget {
     path: String,
 }
 
-/// Owns the store and launches/stops engines. Use from a single thread.
-pub struct Supervisor {
-    store: Store,
+/// Owns a borrowed store handle and launches/stops engines. Use from a single
+/// thread.
+pub struct Supervisor<'a> {
+    store: &'a Store,
     log_dir: PathBuf,
     poll_interval: Duration,
     ready_timeout: Duration,
     health_override: Option<HealthTarget>,
 }
 
-impl Supervisor {
+impl<'a> Supervisor<'a> {
     /// Create a supervisor with the default poll interval (300 ms) and readiness
     /// timeout (240 s).
-    pub fn new(store: Store, log_dir: PathBuf) -> Self {
+    pub fn new(store: &'a Store, log_dir: PathBuf) -> Self {
         Self::with_timeouts(store, log_dir, DEFAULT_POLL_INTERVAL, DEFAULT_READY_TIMEOUT)
     }
 
     /// Create a supervisor with explicit poll interval and readiness timeout
     /// (used by the tests to keep them fast).
     pub fn with_timeouts(
-        store: Store,
+        store: &'a Store,
         log_dir: PathBuf,
         poll_interval: Duration,
         ready_timeout: Duration,
@@ -107,7 +102,7 @@ impl Supervisor {
 
     /// Borrow the underlying store (for queries from the same thread).
     pub fn store(&self) -> &Store {
-        &self.store
+        self.store
     }
 
     /// Load (start) the engine for `config_id` and wait until its health
@@ -116,9 +111,10 @@ impl Supervisor {
     /// * Refuses with [`ControlError::AlreadyRunning`] if an active run's
     ///   process still matches, and [`ControlError::PortBusy`] if the port is
     ///   already listening (protecting a hand-started engine).
-    /// * Validates the program and model files exist, then builds the command
-    ///   via [`build_command`] (no shell), puts the child in its own process
-    ///   group with core dumps disabled, and redirects its output to a log.
+    /// * Validates the program (and model, unless a template config) exists,
+    ///   then builds the command via [`build_command`] (no shell), puts the
+    ///   child in its own process group with core dumps disabled, and redirects
+    ///   its output to a log.
     /// * Polls the health endpoint; on child exit, timeout, or readiness, marks
     ///   the run accordingly.
     pub fn load(&self, config_id: i64) -> Result<Run, ControlError> {
@@ -127,7 +123,7 @@ impl Supervisor {
 
         // 1a. Refuse if an active run still matches (pid + start ticks).
         if let Some(active) = self.store.active_run()? {
-            if self.pid_matches(active.pid, active.start_ticks) {
+            if proc::pid_matches(active.pid, active.start_ticks) {
                 return Err(ControlError::AlreadyRunning { pid: active.pid });
             }
             // Stale active row (process gone/recycled): close it out first.
@@ -141,31 +137,33 @@ impl Supervisor {
         }
 
         // 1b. Refuse if the port is already listening.
-        if Self::is_port_busy(config.port) {
+        if proc::is_port_busy(config.port) {
             return Err(ControlError::PortBusy(config.port));
         }
 
-        // 2. Validate the program and model exist.
-        if looks_like_path(&engine.program) && !Path::new(&engine.program).exists() {
+        // 2. Validate the program (and model, unless a template config whose
+        // model_path is informational) exists.
+        if proc::looks_like_path(&engine.program) && !Path::new(&engine.program).exists() {
             return Err(ControlError::NotFound(format!(
                 "engine program not found: {}",
                 engine.program
             )));
         }
-        if !Path::new(&config.model_path).exists() {
+        if config.arg_template.is_none() && !Path::new(&config.model_path).exists() {
             return Err(ControlError::NotFound(format!(
                 "model file not found: {}",
                 config.model_path
             )));
         }
 
-        let (program, args, env) = build_command(&engine, &config);
+        let (program, args, env) = build_command(&engine, &config)?;
 
         // Reserve the run row first so its id can name the log file.
         let started_at = now_unix();
         let run_id = self.store.insert_run(&Run {
             id: None,
             config_id,
+            kind: RUN_KIND_ENGINE.to_string(),
             pid: 0,
             pgid: None,
             start_ticks: None,
@@ -184,46 +182,22 @@ impl Supervisor {
         let log_path_str = log_path.to_string_lossy().into_owned();
 
         // 3. Spawn: own process group, no core dumps, output to the log.
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .stdout(Stdio::from(log_file.try_clone()?))
-            .stderr(Stdio::from(log_file));
-        if let Some(wd) = &engine.workdir {
-            cmd.current_dir(wd);
-        }
-        for (k, v) in &env {
-            cmd.env(k, v);
-        }
-        // SAFETY: `pre_exec` must be `unsafe` by signature; the closure only
-        // calls `setsid` (new session/process group so we can signal the whole
-        // group) and `setrlimit` (disable core dumps). Both are async-signal-
-        // safe and memory-safe; errors propagate to `spawn`.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let rl = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::setrlimit(libc::RLIMIT_CORE, &rl) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            let _ = self
-                .store
-                .finish_run(run_id, RUN_FAILED, Some(&format!("spawn: {e}")));
-            ControlError::Spawn(format!("{program}: {e}"))
-        })?;
+        let workdir = config
+            .workdir
+            .as_deref()
+            .map(Path::new)
+            .or_else(|| engine.workdir.as_deref().map(Path::new));
+        let mut child =
+            proc::spawn_owned(&program, &args, &env, workdir, log_file).map_err(|e| {
+                let _ = self
+                    .store
+                    .finish_run(run_id, RUN_FAILED, Some(&format!("spawn: {e}")));
+                ControlError::Spawn(format!("{program}: {e}"))
+            })?;
         let pid = child.id();
         // `setsid` makes the child its own process-group leader, so pgid == pid.
         let pgid = pid;
-        let start_ticks = read_start_ticks(pid);
+        let start_ticks = proc::read_start_ticks(pid);
         self.store
             .update_run_start(run_id, pid, pgid, start_ticks, &log_path_str)?;
 
@@ -233,19 +207,20 @@ impl Supervisor {
         // 4. Poll the health endpoint until 2xx, child exit, or timeout.
         loop {
             if let Some(status) = child.try_wait()? {
-                let reason = exit_reason(status);
-                let tail = tail_of(&log_path, 40);
+                let reason = proc::exit_reason(status);
+                let tail = proc::tail_of(&log_path, 40);
                 let _ = self.store.finish_run(run_id, RUN_FAILED, Some(&reason));
                 return Err(ControlError::EngineExited {
                     reason,
                     log_tail: tail,
                 });
             }
-            if probe_health(&health) {
+            if proc::http_ok(&health.host, health.port, &health.path) {
                 let _ = self.store.finish_run(run_id, RUN_READY, None);
                 return Ok(Run {
                     id: Some(run_id),
                     config_id,
+                    kind: RUN_KIND_ENGINE.to_string(),
                     pid,
                     pgid: Some(pgid),
                     start_ticks,
@@ -257,13 +232,8 @@ impl Supervisor {
                 });
             }
             if Instant::now() >= deadline {
-                kill_group(pgid, libc::SIGTERM);
-                std::thread::sleep(Duration::from_millis(100));
-                if self.pid_matches(pid, start_ticks) {
-                    kill_group(pgid, libc::SIGKILL);
-                }
-                let _ = child.wait(); // reap the direct child (we are its parent)
-                let tail = tail_of(&log_path, 40);
+                proc::terminate(pid, pgid, start_ticks, Duration::from_millis(100));
+                let tail = proc::tail_of(&log_path, 40);
                 let _ = self.store.finish_run(
                     run_id,
                     RUN_FAILED,
@@ -289,37 +259,14 @@ impl Supervisor {
         };
 
         // Never signal a process we cannot positively identify.
-        if !self.pid_matches(run.pid, run.start_ticks) {
+        if !proc::pid_matches(run.pid, run.start_ticks) {
             self.store
                 .finish_run(id, RUN_STOPPED, Some("process already gone"))?;
             return Ok(());
         }
 
         let pgid = run.pgid.unwrap_or(run.pid);
-        kill_group(pgid, libc::SIGTERM);
-
-        let deadline = Instant::now() + UNLOAD_GRACE;
-        loop {
-            // The leader's identity is the authority: once it no longer matches
-            // (gone, or a recycled pid we must not signal), stop signalling.
-            if !self.pid_matches(run.pid, run.start_ticks) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                kill_group(pgid, libc::SIGKILL);
-                for _ in 0..20 {
-                    if !self.pid_matches(run.pid, run.start_ticks) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        // Reap the direct child (we are its parent) so no zombie is left behind.
-        reap(run.pid);
+        proc::terminate(run.pid, pgid, run.start_ticks, UNLOAD_GRACE);
 
         self.store.finish_run(id, RUN_STOPPED, None)?;
         Ok(())
@@ -334,7 +281,7 @@ impl Supervisor {
         };
 
         let (engine_running, pid) = match &run {
-            Some(r) => (self.pid_matches(r.pid, r.start_ticks), Some(r.pid)),
+            Some(r) => (proc::pid_matches(r.pid, r.start_ticks), Some(r.pid)),
             None => (false, None),
         };
 
@@ -345,13 +292,16 @@ impl Supervisor {
 
         let port_open = config
             .as_ref()
-            .map(|c| Self::is_port_busy(c.port))
+            .map(|c| proc::is_port_busy(c.port))
             .unwrap_or(false);
 
         let health_ok = if health_probe {
             match (&config, &run) {
                 (Some(c), Some(_)) => match self.store.get_engine(c.engine_id).ok() {
-                    Some(engine) => probe_health(&self.health_target(&engine, c)),
+                    Some(engine) => {
+                        let t = self.health_target(&engine, c);
+                        proc::http_ok(&t.host, t.port, &t.path)
+                    }
                     None => false,
                 },
                 _ => false,
@@ -370,22 +320,6 @@ impl Supervisor {
         }
     }
 
-    /// Whether a TCP listener is accepting connections on `127.0.0.1:<port>`.
-    pub fn is_port_busy(port: u16) -> bool {
-        let addr = format!("127.0.0.1:{port}");
-        let addrs = match addr.to_socket_addrs() {
-            Ok(a) => a,
-            Err(_) => return false,
-        };
-        for a in addrs {
-            if let Ok(stream) = TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
-                drop(stream);
-                return true;
-            }
-        }
-        false
-    }
-
     fn health_target(&self, engine: &Engine, config: &Config) -> HealthTarget {
         match &self.health_override {
             Some(t) => t.clone(),
@@ -396,38 +330,46 @@ impl Supervisor {
             },
         }
     }
-
-    fn pid_matches(&self, pid: u32, start_ticks: Option<i64>) -> bool {
-        match start_ticks {
-            None => false,
-            Some(t) => match read_start_ticks(pid) {
-                Some(current) => current == t,
-                None => false,
-            },
-        }
-    }
 }
+
+/// The placeholders understood by [`substitute_template`] / [`build_command`].
+const PLACEHOLDERS: [&str; 4] = ["model", "ctx", "port", "workdir"];
 
 /// Build the command line for an engine + config, as a pure function.
 ///
-/// Returns `(program, args, env)` where `args` is `base_args`, then
-/// `--model <path>`, `--ctx <n>` (when set), `--port <n>`, then `extra_args`,
-/// and `env` is the config's environment map. Nothing is shell-parsed.
-pub fn build_command(
-    engine: &Engine,
-    config: &Config,
-) -> (String, Vec<String>, Vec<(String, String)>) {
-    let mut args: Vec<String> = Vec::new();
-    args.extend(engine.base_args.iter().cloned());
-    args.push("--model".to_string());
-    args.push(config.model_path.clone());
-    if let Some(ctx) = config.ctx {
-        args.push("--ctx".to_string());
-        args.push(ctx.to_string());
-    }
-    args.push("--port".to_string());
-    args.push(config.port.to_string());
-    args.extend(config.extra_args.iter().cloned());
+/// `(program, args, env)` for one launch, before spawning.
+pub type CommandParts = (String, Vec<String>, Vec<(String, String)>);
+
+/// Returns `(program, args, env)`. When `config.arg_template` is set, `args` is
+/// the template with placeholders substituted (empty optionals dropped) and the
+/// default `--model/--ctx/--port` construction is not used; otherwise `args` is
+/// `base_args`, then `--model <path>`, `--ctx <n>` (when set), `--port <n>`,
+/// then `extra_args`. Nothing is shell-parsed.
+pub fn build_command(engine: &Engine, config: &Config) -> Result<CommandParts, ControlError> {
+    let workdir = config.workdir.as_deref().or(engine.workdir.as_deref());
+    let args = match &config.arg_template {
+        Some(template) => substitute_template(
+            template,
+            &config.model_path,
+            config.ctx,
+            config.port,
+            workdir,
+        )?,
+        None => {
+            let mut args: Vec<String> = Vec::new();
+            args.extend(engine.base_args.iter().cloned());
+            args.push("--model".to_string());
+            args.push(config.model_path.clone());
+            if let Some(ctx) = config.ctx {
+                args.push("--ctx".to_string());
+                args.push(ctx.to_string());
+            }
+            args.push("--port".to_string());
+            args.push(config.port.to_string());
+            args.extend(config.extra_args.iter().cloned());
+            args
+        }
+    };
 
     let env: Vec<(String, String)> = config
         .env
@@ -435,112 +377,187 @@ pub fn build_command(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    (engine.program.clone(), args, env)
+    Ok((engine.program.clone(), args, env))
 }
 
-/// A bare program name (no path separator) is resolved via `$PATH`; anything
-/// with a separator is treated as a path we can check for existence.
-fn looks_like_path(program: &str) -> bool {
-    program.contains('/')
-}
-
-/// Read `/proc/<pid>/stat` field 22 (start time in clock ticks), used to prove
-/// pid identity. Returns `None` if the process is gone, unreadable, or has
-/// already become a zombie/dead (those retain their `starttime`, so they must be
-/// excluded here to avoid treating an exited child as still running).
-fn read_start_ticks(pid: u32) -> Option<i64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let rest = stat.get(close + 1..)?;
-    let mut it = rest.split_whitespace();
-    // After the comm field: [0]=state(3) .. [18]=itrealvalue(21), [19]=starttime(22).
-    let state = it.next()?.chars().next()?;
-    if state == 'Z' || state == 'X' {
-        return None;
+/// Substitute `{model}`, `{ctx}`, `{port}` and `{workdir}` placeholders in a
+/// template, one token at a time.
+///
+/// * `{model}` → `model_path` (a token whose value is empty is dropped).
+/// * `{ctx}` → `ctx` (dropped when `None`).
+/// * `{port}` → `port` (always present).
+/// * `{workdir}` → `workdir` (dropped when `None`).
+/// * Any other `{name}` is a [`ControlError::Invalid`].
+pub fn substitute_template(
+    template: &[String],
+    model_path: &str,
+    ctx: Option<i64>,
+    port: u16,
+    workdir: Option<&str>,
+) -> Result<Vec<String>, ControlError> {
+    let mut out = Vec::with_capacity(template.len());
+    for token in template {
+        // An empty optional placeholder drops the token entirely.
+        if let Some(expanded) = expand_token(token, model_path, ctx, port, workdir)? {
+            out.push(expanded);
+        }
     }
-    for _ in 0..18 {
-        it.next()?;
+    Ok(out)
+}
+
+/// Expand a single template token, or `None` if it resolves to an empty value
+/// and must be dropped.
+fn expand_token(
+    token: &str,
+    model_path: &str,
+    ctx: Option<i64>,
+    port: u16,
+    workdir: Option<&str>,
+) -> Result<Option<String>, ControlError> {
+    if !token.contains('{') {
+        return Ok(Some(token.to_string()));
     }
-    let ticks = it.next()?;
-    ticks.parse::<i64>().ok()
-}
-
-// SAFETY: `killpg(2)` with a numeric pgid and signal is always memory-safe;
-// the return value only reports whether a process in the group was signalled.
-fn kill_group(pgid: u32, sig: i32) {
-    unsafe {
-        libc::killpg(pgid as libc::pid_t, sig);
+    // Validate placeholders before substituting anything.
+    for name in placeholder_names(token) {
+        if !PLACEHOLDERS.contains(&name) {
+            return Err(ControlError::Invalid(format!(
+                "unknown template placeholder {{{name}}}"
+            )));
+        }
     }
-}
 
-// SAFETY: `waitpid(2)` with WNOHANG is a non-blocking, memory-safe reap of the
-// given child; we ignore the status because the run row already records it.
-fn reap(pid: u32) {
-    unsafe {
-        let mut status: libc::c_int = 0;
-        libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG);
-    }
-}
-
-/// Whether an engine exited normally (code) or via a signal.
-fn exit_reason(status: std::process::ExitStatus) -> String {
-    match status.code() {
-        Some(c) => format!("exit code {c}"),
-        None => match status.signal() {
-            Some(s) => format!("signal {s}"),
-            None => "abnormal exit".to_string(),
-        },
-    }
-}
-
-/// Last `n` lines of a file, joined; empty string on any read failure.
-fn tail_of(path: &Path, n: usize) -> String {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return String::new(),
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    lines[start..].join("\n")
-}
-
-/// Hand-rolled HTTP/1.1 GET; returns true iff the response status is 2xx.
-fn probe_health(target: &HealthTarget) -> bool {
-    let host_header = format!("{}:{}", target.host, target.port);
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        target.path, host_header
-    );
-    let addr = format!("{}:{}", target.host, target.port);
-    let addrs = match addr.to_socket_addrs() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    for a in addrs {
-        let mut stream = match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if stream.set_read_timeout(Some(HEALTH_READ_TIMEOUT)).is_err() {
+    let mut s = token.to_string();
+    for (name, value) in [
+        ("model", Some(model_path.to_string())),
+        ("ctx", ctx.map(|c| c.to_string())),
+        ("port", Some(port.to_string())),
+        ("workdir", workdir.map(str::to_string)),
+    ] {
+        let marker = format!("{{{name}}}");
+        if !s.contains(&marker) {
             continue;
         }
-        if stream.write_all(req.as_bytes()).is_err() {
-            continue;
+        match value {
+            None => return Ok(None),
+            Some(v) if v.is_empty() => return Ok(None),
+            Some(v) => s = s.replace(&marker, &v),
         }
-        let mut resp = String::new();
-        if stream.read_to_string(&mut resp).is_err() {
-            continue;
-        }
-        return matches!(first_line_status(&resp), Some(200..=299));
     }
-    false
+    Ok(Some(s))
 }
 
-/// Parse the status code from the first line of an HTTP response ("HTTP/1.1 200 OK").
-fn first_line_status(resp: &str) -> Option<u16> {
-    let first = resp.lines().next()?;
-    let mut parts = first.split_whitespace();
-    let _version = parts.next()?;
-    let code = parts.next()?;
-    code.parse::<u16>().ok()
+/// The placeholder names inside a token, in order (`"a{b}{c}"` → `["b", "c"]`).
+fn placeholder_names(token: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = token;
+    while let Some(start) = rest.find('{') {
+        match rest[start..].find('}') {
+            Some(end) => {
+                names.push(&rest[start + 1..start + end]);
+                rest = &rest[start + end + 1..];
+            }
+            None => break, // unterminated '{': treat the rest literally
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn engine(program: &str) -> Engine {
+        Engine {
+            id: None,
+            name: "e".into(),
+            program: program.into(),
+            workdir: None,
+            base_args: Vec::new(),
+            health_path: "/v1/models".into(),
+            notes: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn config(model: &str) -> Config {
+        Config {
+            id: None,
+            name: "c".into(),
+            engine_id: 1,
+            model_path: model.into(),
+            ctx: None,
+            port: 18090,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            arg_template: None,
+            workdir: None,
+            proxy_effort: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn template_substitutes_all_placeholders() {
+        let template = vec![
+            "{model}".to_string(),
+            "--port".into(),
+            "{port}".into(),
+            "--ctx".into(),
+            "{ctx}".into(),
+            "--workdir".into(),
+            "{workdir}".into(),
+        ];
+        let args =
+            substitute_template(&template, "/m.gguf", Some(204800), 18090, Some("/wd")).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "/m.gguf",
+                "--port",
+                "18090",
+                "--ctx",
+                "204800",
+                "--workdir",
+                "/wd",
+            ]
+        );
+    }
+
+    #[test]
+    fn template_drops_missing_ctx() {
+        let template = vec![
+            "--port".to_string(),
+            "{port}".to_string(),
+            "{ctx}".to_string(),
+            "--tail".to_string(),
+        ];
+        let args = substitute_template(&template, "/m.gguf", None, 18090, None).unwrap();
+        assert_eq!(args, vec!["--port", "18090", "--tail"]);
+    }
+
+    #[test]
+    fn template_drops_empty_model_and_workdir() {
+        let template = vec!["{model}".to_string(), "{workdir}".to_string()];
+        let args = substitute_template(&template, "", None, 18090, None).unwrap();
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn template_unknown_placeholder_is_error() {
+        let template = vec!["--x".to_string(), "{nope}".to_string()];
+        let err = substitute_template(&template, "/m.gguf", None, 18090, None).unwrap_err();
+        assert!(matches!(err, ControlError::Invalid(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn build_command_uses_template_instead_of_defaults() {
+        let mut c = config("/m.gguf");
+        c.arg_template = Some(vec!["{model}".into(), "--port".into(), "{port}".into()]);
+        let (program, args, _env) = build_command(&engine("/bin/ie-serve"), &c).unwrap();
+        assert_eq!(program, "/bin/ie-serve");
+        assert_eq!(args, vec!["/m.gguf", "--port", "18090"]);
+    }
 }

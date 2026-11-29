@@ -122,6 +122,7 @@ fn active_and_recent_runs() {
     let mk = |pid: u32, status: &str| corral::store::Run {
         id: None,
         config_id: cid,
+        kind: corral::store::RUN_KIND_ENGINE.to_string(),
         pid,
         pgid: Some(pid),
         start_ticks: Some(100),
@@ -144,8 +145,12 @@ fn active_and_recent_runs() {
     let active = s.active_run().unwrap().unwrap();
     assert_eq!(active.id, Some(r2));
     assert_eq!(active.status, "ready");
+    // A live run is not finished: `stopped_at` must stay unset.
+    assert_eq!(active.stopped_at, None, "ready run must not look stopped");
 
     s.finish_run(r2, "stopped", Some("done")).unwrap();
+    let done = s.recent_runs(1).unwrap().pop().unwrap();
+    assert!(done.stopped_at.is_some(), "stopped run needs a timestamp");
     // Only r1 remains active.
     let active = s.active_run().unwrap().unwrap();
     assert_eq!(active.id, Some(r1));

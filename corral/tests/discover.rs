@@ -95,7 +95,7 @@ fn seed_adds_but_does_not_clobber() {
     // And the seeded base_args are empty (flags live in configs).
     let llama = store.get_engine_by_name("llama.cpp").unwrap().unwrap();
     assert!(llama.base_args.is_empty());
-    assert_eq!(llama.health_path, "/health");
+    assert_eq!(llama.health_path, "/v1/models");
 }
 
 #[test]

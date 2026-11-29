@@ -29,7 +29,7 @@ fn build_command_args_without_ctx() {
         ..config("c", 1, "/m.gguf", 18090)
     };
 
-    let (program, args, env) = build_command(&e, &c);
+    let (program, args, env) = build_command(&e, &c).expect("command builds");
     assert_eq!(program, "/bin/llama-server");
     assert_eq!(
         args,
@@ -45,7 +45,7 @@ fn build_command_args_with_ctx_and_extra_order() {
     c.ctx = Some(204800);
     c.extra_args = vec!["--effort".into(), "high".into()];
 
-    let (_, args, _) = build_command(&e, &c);
+    let (_, args, _) = build_command(&e, &c).expect("command builds");
     // base_args (empty), --model, --ctx, --port, then extra_args.
     assert_eq!(
         args,
@@ -70,7 +70,7 @@ fn load_refuses_busy_port() {
         .save_config(&config("c", eid, model.to_string_lossy().as_ref(), port))
         .unwrap();
 
-    let sup = Supervisor::new(store, dir.join("logs"));
+    let sup = Supervisor::new(&store, dir.join("logs"));
     let err = sup.load(cid).unwrap_err();
     assert!(
         matches!(err, ControlError::PortBusy(p) if p == port),
@@ -140,7 +140,7 @@ fn load_then_unload_fake_engine() {
         .unwrap();
 
     let sup = Supervisor::with_timeouts(
-        store,
+        &store,
         dir.join("logs"),
         Duration::from_millis(50),
         Duration::from_secs(15),
@@ -205,7 +205,7 @@ fn load_timeout_kills_engine_and_marks_failed() {
 
     // No health server, so the engine never becomes ready; 200 ms timeout.
     let sup = Supervisor::with_timeouts(
-        store,
+        &store,
         dir.join("logs"),
         Duration::from_millis(20),
         Duration::from_millis(200),
@@ -249,6 +249,7 @@ fn stale_start_ticks_are_not_killed() {
         .insert_run(&Run {
             id: None,
             config_id: cid,
+            kind: "engine".into(),
             pid,
             pgid: Some(pid),
             start_ticks: Some(1),
@@ -260,7 +261,7 @@ fn stale_start_ticks_are_not_killed() {
         })
         .unwrap();
 
-    let sup = Supervisor::new(store, dir.join("logs"));
+    let sup = Supervisor::new(&store, dir.join("logs"));
     assert!(
         !sup.status(false).engine_running,
         "stale ticks must read as not-running"
@@ -309,7 +310,7 @@ fn log_file_is_created_and_contains_output() {
         .unwrap();
 
     let sup = Supervisor::with_timeouts(
-        store,
+        &store,
         dir.join("logs"),
         Duration::from_millis(20),
         Duration::from_secs(5),

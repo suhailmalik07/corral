@@ -64,4 +64,64 @@ pub enum ControlError {
     /// Spawning the engine process failed (program missing, exec error, ...).
     #[error("failed to start engine: {0}")]
     Spawn(String),
+
+    /// Building the sidecar binary (when missing) failed; `log_tail` carries the
+    /// end of the captured `cargo build` output.
+    #[error("sidecar build failed; last log lines:\n{log_tail}")]
+    Build {
+        /// Tail of the `cargo build` log.
+        log_tail: String,
+    },
+
+    /// A [`Stack`](crate::stack::Stack) `up` failed partway: `step` names the
+    /// service that failed and `message` the underlying cause.
+    #[error("failed to start {step}: {message}")]
+    StackUp {
+        /// Which step of `up` failed.
+        step: UpStep,
+        /// The underlying error message.
+        message: String,
+    },
+
+    /// A supervised service (sidecar/proxy) exited before becoming ready.
+    #[error("{service} exited before becoming ready ({reason}); last log lines:\n{log_tail}")]
+    ServiceExited {
+        /// Which service (`sidecar` / `proxy`).
+        service: &'static str,
+        /// Why the process exited (exit code or signal).
+        reason: String,
+        /// The tail of the service log.
+        log_tail: String,
+    },
+
+    /// A supervised service (sidecar/proxy) did not become ready in time.
+    #[error("{service} did not become ready in time; last log lines:\n{log_tail}")]
+    ServiceTimeout {
+        /// Which service (`sidecar` / `proxy`).
+        service: &'static str,
+        /// The tail of the service log.
+        log_tail: String,
+    },
+}
+
+/// The steps of a stack `up`, in start order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpStep {
+    /// The engine (`Supervisor::load`).
+    Engine,
+    /// The sidecar (when `use_sidecar`).
+    Sidecar,
+    /// The Claude proxy.
+    Proxy,
+}
+
+impl std::fmt::Display for UpStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            UpStep::Engine => "engine",
+            UpStep::Sidecar => "sidecar",
+            UpStep::Proxy => "proxy",
+        };
+        f.write_str(s)
+    }
 }

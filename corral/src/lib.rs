@@ -17,26 +17,38 @@
 //!   configured port, waiting for it to answer its health endpoint, and stopping
 //!   it again — while guaranteeing that only the process group this crate
 //!   actually started is ever signalled.
+//! * **Services** ([`services`]): the `ie-sidecar` guard proxy and the Claude
+//!   proxy, supervised with the same safety rules.
+//! * **Stack** ([`stack`]): engine + sidecar + proxy as one unit (`up`/`down`).
+//! * **Code launchers** ([`code`]): the `code` subcommand that replaces
+//!   `code.sh`.
 //!
 //! Every public call returns a typed [`ControlError`]; nothing here panics on bad
 //! input. The only `unsafe` in the crate is the handful of `libc` process/signal
 //! calls required by the task (`setsid`/`setrlimit` in the spawn `pre_exec`,
-//! `kill`/`killpg`/`waitpid` for status and teardown); each is confined to a
-//! documented helper and justified in [`supervisor`].
+//! `kill`/`killpg`/`waitpid` for status and teardown, and `exec` in the code
+//! launcher); each is confined to a documented helper in [`proc`] / [`code`].
 
 #![warn(missing_docs)]
 
+pub mod code;
 pub mod discover;
 pub mod error;
+pub mod proc;
+pub mod seed;
+pub mod services;
+pub mod stack;
 pub mod store;
 pub mod supervisor;
 
 pub use discover::{discover_engines, seed_engines, DiscoveredEngine};
-pub use error::ControlError;
+pub use error::{ControlError, UpStep};
+pub use seed::{first_gguf, seed_stack, SeedReport};
 pub use store::{
-    default_db_path, default_log_dir, Config, Engine, Run, Store, DEFAULT_PORT, PROXY_PORT,
+    default_db_path, default_log_dir, default_settings, project_root, Config, Engine, Run, Store,
+    DEFAULT_PORT, PROXY_PORT,
 };
-pub use supervisor::{build_command, Status, Supervisor};
+pub use supervisor::{build_command, substitute_template, Status, Supervisor};
 
 /// Current wall-clock time as Unix seconds (never panics; `0` if the clock is
 /// unavailable, which is only possible on a broken system).

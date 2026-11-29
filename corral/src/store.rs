@@ -35,9 +35,18 @@ pub const RUN_STOPPED: &str = "stopped";
 /// Run status constants (stored in the `runs.status` column).
 pub const RUN_CRASHED: &str = "crashed";
 
-const SCHEMA_VERSION: i32 = 1;
+/// Run-kind constants (stored in the `runs.kind` column).
+pub const RUN_KIND_ENGINE: &str = "engine";
+/// Run-kind constants (stored in the `runs.kind` column).
+pub const RUN_KIND_SIDECAR: &str = "sidecar";
+/// Run-kind constants (stored in the `runs.kind` column).
+pub const RUN_KIND_PROXY: &str = "proxy";
 
-const SCHEMA_V1: &str = "
+const SCHEMA_VERSION: i32 = 2;
+
+/// The v2 schema, applied to a fresh database (version 0). Existing v1
+/// databases are upgraded in place by [`MIGRATE_V1_TO_V2`].
+const SCHEMA_V2: &str = "
 CREATE TABLE engines (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
   program TEXT NOT NULL, workdir TEXT, base_args TEXT NOT NULL DEFAULT '[]',
@@ -48,15 +57,26 @@ CREATE TABLE configs (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, engine_id INTEGER NOT NULL REFERENCES engines(id) ON DELETE RESTRICT,
   model_path TEXT NOT NULL, ctx INTEGER, port INTEGER NOT NULL DEFAULT 18090,
   extra_args TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}',
+  arg_template TEXT, workdir TEXT, proxy_effort TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE runs (
   id INTEGER PRIMARY KEY, config_id INTEGER NOT NULL REFERENCES configs(id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL DEFAULT 'engine',
   pid INTEGER NOT NULL, pgid INTEGER, start_ticks INTEGER,
   status TEXT NOT NULL,
   log_path TEXT, started_at INTEGER NOT NULL, stopped_at INTEGER, exit_note TEXT
 );
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+/// Additive, idempotent v1 → v2 upgrade: new nullable config columns and the
+/// `runs.kind` column (defaulting to `engine`, so existing rows keep working).
+const MIGRATE_V1_TO_V2: &str = "
+ALTER TABLE configs ADD COLUMN arg_template TEXT;
+ALTER TABLE configs ADD COLUMN workdir TEXT;
+ALTER TABLE configs ADD COLUMN proxy_effort TEXT;
+ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'engine';
 ";
 
 /// A known engine binary (one of the llama.cpp `llama-server` forks or the
@@ -102,6 +122,14 @@ pub struct Config {
     pub extra_args: Vec<String>,
     /// JSON object of strings exported into the child environment.
     pub env: BTreeMap<String, String>,
+    /// JSON array of strings used verbatim (after placeholder substitution) in
+    /// place of the default `--model/--ctx/--port` construction, when set.
+    pub arg_template: Option<Vec<String>>,
+    /// Working-directory override for the launch (overrides the engine's).
+    pub workdir: Option<String>,
+    /// The `REASONING_EFFORT` value for the Claude proxy when this config is
+    /// loaded (falls back to the `proxy_effort` setting when absent).
+    pub proxy_effort: Option<String>,
     /// Unix seconds.
     pub created_at: i64,
     /// Unix seconds.
@@ -115,6 +143,9 @@ pub struct Run {
     pub id: Option<i64>,
     /// References [`Config::id`].
     pub config_id: i64,
+    /// Which service this run belongs to: [`RUN_KIND_ENGINE`],
+    /// [`RUN_KIND_SIDECAR`], or [`RUN_KIND_PROXY`].
+    pub kind: String,
     /// Engine process id.
     pub pid: u32,
     /// Process-group id (equals the pid because the child calls `setsid`).
@@ -267,18 +298,32 @@ impl Store {
     }
 
     /// Insert a new config (`id == None`) or update the row `id` points at.
-    /// Validates the port and that the engine exists. Returns the row id.
+    /// Validates the port, that the engine exists, and the model/arg-template
+    /// combination. Returns the row id.
     pub fn save_config(&self, config: &Config) -> Result<i64, ControlError> {
         validate_port(config.port)?;
         self.get_engine(config.engine_id)?;
+        // A config without an arg template must name a real model file; a
+        // template config may leave the model empty (it is informational).
+        if config.arg_template.is_none() && config.model_path.is_empty() {
+            return Err(ControlError::Invalid(
+                "model_path must be non-empty unless arg_template is set".into(),
+            ));
+        }
         let now = now_unix();
         let extra_args = serde_json::to_string(&config.extra_args)?;
         let env = serde_json::to_string(&config.env)?;
+        let arg_template = config
+            .arg_template
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         match config.id {
             Some(id) => {
                 let n = self.conn.execute(
                     "UPDATE configs SET name=?1, engine_id=?2, model_path=?3, ctx=?4, port=?5, \
-                     extra_args=?6, env=?7, updated_at=?8 WHERE id=?9",
+                     extra_args=?6, env=?7, arg_template=?8, workdir=?9, proxy_effort=?10, \
+                     updated_at=?11 WHERE id=?12",
                     params![
                         config.name,
                         config.engine_id,
@@ -287,6 +332,9 @@ impl Store {
                         config.port,
                         extra_args,
                         env,
+                        arg_template,
+                        config.workdir,
+                        config.proxy_effort,
                         now,
                         id
                     ],
@@ -298,8 +346,9 @@ impl Store {
             }
             None => {
                 self.conn.execute(
-                    "INSERT INTO configs (name, engine_id, model_path, ctx, port, extra_args, env, created_at, updated_at) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    "INSERT INTO configs (name, engine_id, model_path, ctx, port, extra_args, env, \
+                     arg_template, workdir, proxy_effort, created_at, updated_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                     params![
                         config.name,
                         config.engine_id,
@@ -308,6 +357,9 @@ impl Store {
                         config.port,
                         extra_args,
                         env,
+                        arg_template,
+                        config.workdir,
+                        config.proxy_effort,
                         now,
                         now
                     ],
@@ -320,7 +372,8 @@ impl Store {
     /// All configs, ordered by name.
     pub fn list_configs(&self) -> Result<Vec<Config>, ControlError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, engine_id, model_path, ctx, port, extra_args, env, created_at, updated_at \
+            "SELECT id, name, engine_id, model_path, ctx, port, extra_args, env, \
+             arg_template, workdir, proxy_effort, created_at, updated_at \
              FROM configs ORDER BY name",
         )?;
         let mut rows = stmt.query([])?;
@@ -334,7 +387,8 @@ impl Store {
     /// Fetch a config by id, or [`ControlError::NotFound`].
     pub fn get_config(&self, id: i64) -> Result<Config, ControlError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, engine_id, model_path, ctx, port, extra_args, env, created_at, updated_at \
+            "SELECT id, name, engine_id, model_path, ctx, port, extra_args, env, \
+             arg_template, workdir, proxy_effort, created_at, updated_at \
              FROM configs WHERE id=?1",
         )?;
         let mut rows = stmt.query([id])?;
@@ -347,7 +401,8 @@ impl Store {
     /// Fetch a config by name (`None` if absent).
     pub fn get_config_by_name(&self, name: &str) -> Result<Option<Config>, ControlError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, engine_id, model_path, ctx, port, extra_args, env, created_at, updated_at \
+            "SELECT id, name, engine_id, model_path, ctx, port, extra_args, env, \
+             arg_template, workdir, proxy_effort, created_at, updated_at \
              FROM configs WHERE name=?1",
         )?;
         let mut rows = stmt.query([name])?;
@@ -370,10 +425,11 @@ impl Store {
     /// Insert a run row and return its id.
     pub fn insert_run(&self, run: &Run) -> Result<i64, ControlError> {
         self.conn.execute(
-            "INSERT INTO runs (config_id, pid, pgid, start_ticks, status, log_path, started_at, stopped_at, exit_note) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO runs (config_id, kind, pid, pgid, start_ticks, status, log_path, started_at, stopped_at, exit_note) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 run.config_id,
+                run.kind,
                 run.pid,
                 run.pgid,
                 run.start_ticks,
@@ -407,15 +463,23 @@ impl Store {
     }
 
     /// Mark a run finished: set status, `stopped_at`, and an optional note.
+    /// End a run: set its status and, for a terminal status, its `stopped_at`.
+    ///
+    /// `ready` is not terminal, so a healthy run keeps `stopped_at` NULL.
     pub fn finish_run(
         &self,
         id: i64,
         status: &str,
         exit_note: Option<&str>,
     ) -> Result<(), ControlError> {
+        let stopped_at = if status == RUN_READY {
+            None
+        } else {
+            Some(now_unix())
+        };
         let n = self.conn.execute(
             "UPDATE runs SET status=?1, stopped_at=?2, exit_note=?3 WHERE id=?4",
-            params![status, now_unix(), exit_note, id],
+            params![status, stopped_at, exit_note, id],
         )?;
         if n == 0 {
             return Err(ControlError::NotFound(format!("run {id} not found")));
@@ -423,13 +487,18 @@ impl Store {
         Ok(())
     }
 
-    /// The most recent run whose status is still `starting` or `ready`, if any.
+    /// The most recent engine run whose status is still `starting` or `ready`.
     pub fn active_run(&self) -> Result<Option<Run>, ControlError> {
+        self.active_run_by_kind(RUN_KIND_ENGINE)
+    }
+
+    /// The most recent run of `kind` whose status is still `starting` or `ready`.
+    pub fn active_run_by_kind(&self, kind: &str) -> Result<Option<Run>, ControlError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, config_id, pid, pgid, start_ticks, status, log_path, started_at, stopped_at, exit_note \
-             FROM runs WHERE status IN ('starting','ready') ORDER BY id DESC LIMIT 1",
+            "SELECT id, config_id, kind, pid, pgid, start_ticks, status, log_path, started_at, stopped_at, exit_note \
+             FROM runs WHERE kind=?1 AND status IN ('starting','ready') ORDER BY id DESC LIMIT 1",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([kind])?;
         match rows.next()? {
             Some(row) => Ok(Some(run_from_row(row)?)),
             None => Ok(None),
@@ -440,7 +509,7 @@ impl Store {
     pub fn recent_runs(&self, limit: usize) -> Result<Vec<Run>, ControlError> {
         let limit = limit.clamp(1, 10000) as i64;
         let mut stmt = self.conn.prepare(
-            "SELECT id, config_id, pid, pgid, start_ticks, status, log_path, started_at, stopped_at, exit_note \
+            "SELECT id, config_id, kind, pid, pgid, start_ticks, status, log_path, started_at, stopped_at, exit_note \
              FROM runs ORDER BY id DESC LIMIT ?1",
         )?;
         let mut rows = stmt.query(params![limit])?;
@@ -470,6 +539,55 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Read a settings value, falling back to [`default_settings`] when the key
+    /// is not stored. Errors with [`ControlError::Invalid`] for an unknown key.
+    pub fn setting(&self, key: &str) -> Result<String, ControlError> {
+        if let Some(v) = self.get_setting(key)? {
+            return Ok(v);
+        }
+        default_settings()
+            .remove(key)
+            .ok_or_else(|| ControlError::Invalid(format!("unknown setting '{key}'")))
+    }
+}
+
+/// The project root: the parent directory of this crate (the directory that
+/// holds `model.sh`, `serve-*.sh`, `sidecar/`, `claude-local/`, ...).
+pub fn project_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The default settings values, used when a key is not stored in the database.
+/// Path-valued defaults are resolved against [`project_root`].
+pub fn default_settings() -> BTreeMap<String, String> {
+    let root = project_root();
+    let mut m = BTreeMap::new();
+    m.insert("use_sidecar".into(), "1".into());
+    m.insert("front_port".into(), "8090".into());
+    m.insert("engine_port".into(), "18090".into());
+    m.insert("proxy_port".into(), "8091".into());
+    m.insert(
+        "proxy_script".into(),
+        root.join("claude-local/anthropic_proxy.py")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    m.insert(
+        "sidecar_bin".into(),
+        root.join("sidecar/target/release/ie-sidecar")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    m.insert(
+        "sidecar_dir".into(),
+        root.join("sidecar").to_string_lossy().into_owned(),
+    );
+    m.insert("proxy_effort".into(), "high".into());
+    m
 }
 
 /// The default database path.
@@ -526,9 +644,18 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 fn migrate(conn: &mut Connection) -> Result<(), ControlError> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < SCHEMA_VERSION {
+    if version < 1 {
+        // Fresh database: create the current schema.
         let tx = conn.transaction()?;
-        tx.execute_batch(SCHEMA_V1)?;
+        tx.execute_batch(SCHEMA_V2)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        tx.commit()?;
+        return Ok(());
+    }
+    if version < 2 {
+        // v1 → v2: additive columns only; existing rows keep their data.
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATE_V1_TO_V2)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -564,6 +691,7 @@ fn config_from_row(row: &rusqlite::Row<'_>) -> Result<Config, ControlError> {
     let port: i64 = row.get(5)?;
     let extra_args: String = row.get(6)?;
     let env: String = row.get(7)?;
+    let arg_template: Option<String> = row.get(8)?;
     let port = u16::try_from(port)
         .map_err(|_| ControlError::Invalid(format!("stored port {port} is out of range")))?;
     Ok(Config {
@@ -575,8 +703,14 @@ fn config_from_row(row: &rusqlite::Row<'_>) -> Result<Config, ControlError> {
         port,
         extra_args: serde_json::from_str(&extra_args)?,
         env: serde_json::from_str(&env)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        arg_template: arg_template
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+        workdir: row.get(9)?,
+        proxy_effort: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -584,14 +718,15 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> Result<Run, ControlError> {
     Ok(Run {
         id: row.get(0)?,
         config_id: row.get(1)?,
-        pid: row.get(2)?,
-        pgid: row.get(3)?,
-        start_ticks: row.get(4)?,
-        status: row.get(5)?,
-        log_path: row.get(6)?,
-        started_at: row.get(7)?,
-        stopped_at: row.get(8)?,
-        exit_note: row.get(9)?,
+        kind: row.get(2)?,
+        pid: row.get(3)?,
+        pgid: row.get(4)?,
+        start_ticks: row.get(5)?,
+        status: row.get(6)?,
+        log_path: row.get(7)?,
+        started_at: row.get(8)?,
+        stopped_at: row.get(9)?,
+        exit_note: row.get(10)?,
     })
 }
 

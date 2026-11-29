@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use ui::{AppConfig, CorralApp};
 
+mod control;
 mod ui;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8090";

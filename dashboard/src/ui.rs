@@ -11,12 +11,14 @@
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Layout, Pos2, RichText, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Sense, Stroke, Vec2};
 
 use corral_dashboard::model::http::Client as SidecarClient;
 use corral_dashboard::model::{Collector, RequestRecord, Snapshot, StatusClass, SPARKLINE_DRAW};
+
+use crate::control::panel::{self, Intent};
+use crate::control::thread;
+use crate::control::{ControlHandle, Event, PanelState, UnloadAction};
 
 /// CLI/launch configuration for the app.
 #[derive(Clone, Debug)]
@@ -92,32 +94,27 @@ fn status_color(class: StatusClass) -> Color32 {
 // ---------------------------------------------------------------------------
 
 enum Cmd {
-    /// Phase-2 seam: pause polling while a model loads (used by `corral`).
-    #[allow(dead_code)]
+    /// Pause polling while a model loads.
     Pause,
-    /// Phase-2 seam: resume polling (used by `corral`).
-    #[allow(dead_code)]
+    /// Resume polling after a load finishes or fails.
     Resume,
     PollNow,
 }
 
-/// Handle for steering the poll thread. Cloneable; the phase-2 panel keeps one.
+/// Handle for steering the poll thread. Cloneable; the control panel keeps one
+/// to pause the metrics poll during a load and resume it afterwards.
 #[derive(Clone)]
 pub struct PollControl {
     tx: Sender<Cmd>,
 }
 
 impl PollControl {
-    /// Phase-2 seam: stop polling while a model loads. Unused until `corral`
-    /// provides the engine/config panel.
-    #[allow(dead_code)]
+    /// Stop polling while a model loads.
     pub fn pause(&self) {
         let _ = self.tx.send(Cmd::Pause);
     }
 
-    /// Phase-2 seam: resume polling after a model load. Unused until `corral`
-    /// provides the engine/config panel.
-    #[allow(dead_code)]
+    /// Resume polling after a model load finishes or fails.
     pub fn resume(&self) {
         let _ = self.tx.send(Cmd::Resume);
     }
@@ -201,6 +198,11 @@ pub struct CorralApp {
     poll_control: PollControl,
     state: Option<UiState>,
     spawn_error: Option<String>,
+    // Phase 2 — engine/config control panel.
+    panel: PanelState,
+    control_rx: Option<Receiver<Event>>,
+    control_handle: Option<ControlHandle>,
+    control_notice: Option<String>,
 }
 
 impl CorralApp {
@@ -208,12 +210,30 @@ impl CorralApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let ctx = cc.egui_ctx.clone();
         let (rx, poll_control, spawn_error) = spawn_poll(cfg.clone(), ctx);
+
+        // The control thread owns the SQLite store; the UI only drains events.
+        let (control_rx, control_handle, control_notice) = match corral::Store::open_default() {
+            Ok(store) => match thread::spawn(store) {
+                Ok((event_rx, handle)) => (Some(event_rx), Some(handle), None),
+                Err(e) => (None, None, Some(e)),
+            },
+            Err(e) => (
+                None,
+                None,
+                Some(format!("cannot open corral database: {e}")),
+            ),
+        };
+
         Self {
             cfg,
             rx,
             poll_control,
             state: None,
             spawn_error,
+            panel: PanelState::new(),
+            control_rx,
+            control_handle,
+            control_notice,
         }
     }
 
@@ -221,6 +241,51 @@ impl CorralApp {
         while let Ok(st) = self.rx.try_recv() {
             self.state = Some(st);
         }
+    }
+
+    fn drain_control(&mut self) {
+        let events: Vec<Event> = match &self.control_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        for ev in events {
+            self.handle_control_event(ev);
+        }
+    }
+
+    fn handle_control_event(&mut self, ev: Event) {
+        match ev {
+            Event::Options { engines, configs } => self.panel.apply_options(engines, configs),
+            Event::Status { live } => self.panel.apply_live(live),
+            Event::Recent { runs } => self.panel.apply_recent(runs),
+            Event::LoadSucceeded { config_id, name } => {
+                self.panel.load_succeeded(config_id, name);
+                self.poll_control.resume();
+            }
+            Event::LoadFailed { message } => {
+                self.panel.load_failed(message);
+                self.poll_control.resume();
+            }
+            Event::Unloaded => self.panel.unload_finished(),
+            Event::Error { message } => self.control_notice = Some(message),
+        }
+    }
+
+    /// Begin a load for `config_id`: send the command and pause the metrics poll.
+    fn do_load(&mut self, config_id: i64) {
+        if let Some(h) = &self.control_handle {
+            h.load(config_id);
+        }
+        self.poll_control.pause();
+        self.control_notice = None;
+    }
+
+    /// Begin an unload: send the command.
+    fn do_unload(&mut self) {
+        if let Some(h) = &self.control_handle {
+            h.unload();
+        }
+        self.control_notice = None;
     }
 
     fn status(&self) -> Status {
@@ -294,18 +359,18 @@ impl CorralApp {
     fn footer(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("footer").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("engine controls").small().strong().weak());
-                ui.label(RichText::new("— coming from `corral`").small().weak());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let poll = self
-                        .state
-                        .as_ref()
-                        .map(|s| s.snapshot.poll_count)
-                        .unwrap_or(0);
-                    ui.label(RichText::new(format!("poll #{poll}")).small().weak());
-                });
-            });
+            let control_available = self.control_handle.is_some();
+            let intent = panel::show(&mut self.panel, control_available, &self.control_notice, ui);
+            match intent {
+                Some(Intent::Load(id)) => self.do_load(id),
+                Some(Intent::Unload) => self.do_unload(),
+                Some(Intent::RefreshOptions) => {
+                    if let Some(h) = &self.control_handle {
+                        h.refresh_options();
+                    }
+                }
+                None => {}
+            }
             ui.add_space(4.0);
         });
     }
@@ -475,6 +540,7 @@ impl CorralApp {
 impl eframe::App for CorralApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
+        self.drain_control();
 
         let (quit, refresh) = ctx.input(|i| {
             (
@@ -489,12 +555,43 @@ impl eframe::App for CorralApp {
             self.poll_control.refresh();
             ctx.request_repaint();
         }
-        // Backstop so the UI keeps draining the channel even if publishes stop.
+
+        // Control-panel keys, only when no text field has focus.
+        let has_focus = ctx.memory(|m| m.focused().is_some());
+        if !has_focus {
+            let (load_key, unload_key, status_key) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::L),
+                    i.key_pressed(egui::Key::U),
+                    i.key_pressed(egui::Key::F5),
+                )
+            });
+            if load_key {
+                if let Some((id, _name)) = self.panel.begin_load() {
+                    self.do_load(id);
+                }
+                ctx.request_repaint();
+            }
+            if unload_key {
+                if self.panel.request_unload() == UnloadAction::Unload {
+                    self.do_unload();
+                }
+                ctx.request_repaint();
+            }
+            if status_key {
+                if let Some(h) = &self.control_handle {
+                    h.refresh_status();
+                }
+            }
+        }
+
+        // Backstop so the UI keeps draining the channels even if publishes stop.
         ctx.request_repaint_after(self.cfg.interval);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain(); // idempotent; ensures a fresh snapshot even if `logic` was skipped
+        self.drain_control();
         self.header(ui);
         self.footer(ui);
         self.body(ui);

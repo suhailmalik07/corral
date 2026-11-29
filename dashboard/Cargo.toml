@@ -15,6 +15,10 @@ name = "corral-dashboard"
 path = "src/main.rs"
 
 [dependencies]
+# The control plane: SQLite registry + lifecycle supervisor for the engine,
+# sidecar and Claude proxy. Used only on the dedicated control thread; no direct
+# rusqlite/sqlite or process spawning lives in this crate.
+corral = { path = "../corral" }
 # egui/eframe — immediate-mode UI. eframe 0.37 is the latest stable (rust-version
 # 1.95). Its wgpu renderer and winit (wayland/x11/xkbcommon) backend dlopen the
 # system libraries at runtime, so the missing -devel headers on this box do not

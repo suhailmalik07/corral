@@ -14,11 +14,12 @@ sparkline, and the recent-request ring.
 | Crate | Version | Why |
 |---|---|---|
 | `eframe` / `egui` | **0.37.0** (latest stable; `rust-version` 1.95) | Immediate-mode UI. Verified to build here: its `wgpu` renderer and `winit` (wayland/x11/xkbcommon) backend **dlopen** the system libraries at runtime, so the missing `-devel` headers on this box do not affect the build. Verified with `cargo info eframe` + docs.rs + a clean probe build. |
+| `corral` | path `../corral` | The control plane (SQLite registry + lifecycle supervisor). Used only on the dedicated control thread. |
 | `ureq` | 3.5.2 (`default-features = false`) | Small blocking HTTP client for the data layer; no TLS/gzip (plain loopback HTTP). |
 | `serde_json` | 1 | Parsing the sidecar's JSON endpoints. |
 
-No plotting crate, no SQLite/rusqlite, no process spawning. Everything else is
-`std` + the data layer.
+No plotting crate, no direct `rusqlite`/SQLite, and no process spawning in this
+crate — all of that lives inside `corral`, driven from the control thread only.
 
 ## Why GPUI was dropped (rationale, kept for the record)
 
@@ -61,14 +62,18 @@ dashboard/
 └── src/
     ├── lib.rs            # pub mod model (data layer only) + #![forbid(unsafe_code)]
     ├── main.rs           # CLI parsing + eframe::run_native
-    ├── ui.rs             # the egui app (CorralApp), poll thread, PollControl seam
+    ├── ui.rs             # the egui app (CorralApp), metrics poll thread, PollControl
+    ├── control/          # PHASE 2 — engine/config panel over `corral`
+    │   ├── mod.rs        # module decls + re-exports
+    │   ├── state.rs      # pure panel state machine (no egui/thread) + tests
+    │   ├── thread.rs     # control thread, command/event channels, Actions trait + tests
+    │   └── panel.rs      # egui rendering of the footer panel
     └── model/            # PURE DATA LAYER — no UI, no globals, fully unit-tested
         ├── mod.rs        prometheus.rs   requests.rs   history.rs
         ├── rate.rs       snapshot.rs     demo.rs       http.rs   collector.rs
 ```
 
-`src/model/` is unchanged from the original data layer and independent of the UI;
-a phase-2 `corral` control panel consumes the same `Snapshot`.
+`src/model/` is unchanged from the original data layer and independent of the UI.
 
 ## Layout (top to bottom)
 
@@ -86,11 +91,25 @@ a phase-2 `corral` control panel consumes the same `Snapshot`.
 4. **Recent requests table** — `egui::Grid` inside a `ScrollArea`; short id,
    client, status, ms, ttft, tok/s, tokens, retries, stripped; status coloured
    2xx green / 4xx amber / 5xx+err red; capped at the 50 newest.
-5. **Footer** (`egui::Panel::bottom`, visibly separated by its separator line) —
-   reserved for the phase-2 engine/config panel; currently shows a muted
-   "engine controls — coming from `corral`" placeholder plus the poll count.
+5. **Footer / engine-control panel** (`egui::Panel::bottom`, visibly separated
+   by its separator line):
+   - **Pickers** — engine dropdown (`name`, `(MISSING)` when the program doesn't
+     exist) and config dropdown (`name — engine #id, ctx`); selecting a config
+     preselects its engine.
+   - **Buttons** — `Load` (enabled when idle + a config is selected + nothing
+     running), `Unload` (enabled when something is running or loading), `Refresh`.
+   - **Live state** — `engine` / `sidecar` / `proxy`, each with pid, port, and
+     `up`/`external`/`down`, refreshed every 1 s by the control thread.
+   - **Load progress** — `loading — starting <config>…` with elapsed seconds,
+     then `ready`, or the `ControlError` message verbatim in red with the log tail
+     monospace and scrollable.
+   - **Recent runs** — last 5 rows (`config_id`, kind, status, `HH:MM:SS`).
+   - **Safety** — unloading a ready run asks once ("Unload `<config>`? This frees
+     VRAM") with Yes/Cancel.
 
-Keys: `q`/`Esc` quit, `r` force refresh — handled centrally in `App::logic`.
+Keys: `q`/`Esc` quit, `r` force refresh, `l` load, `u` unload, `F5` refresh
+status — all handled centrally in `App::logic`; `l`/`u`/`F5` only fire when no
+text field has focus.
 
 ## How polling works (never blocks the UI)
 
@@ -101,8 +120,18 @@ thread drains the channel with non-blocking `try_recv` in `logic`/`ui` — it ne
 waits on the network.
 
 A cloneable [`PollControl`](src/ui.rs) handle (`pause`/`resume`/`refresh`) is the
-seam the phase-2 panel uses to halt polling while a model loads and resume after.
+seam the panel uses to halt metrics polling while a model loads and resume after.
 It is exercised by a headless unit test (windowless `egui::Context::default()`).
+
+## How the control panel is threaded
+
+`Store`/`rusqlite::Connection` is `Send` but not `Sync`, and `Stack` borrows the
+store, so nothing is shared: one dedicated `corral-control` thread owns the
+`Store` and, per command, builds `Supervisor`/`ServiceManager`/`Stack` by borrowing
+its own store. Commands go in over `mpsc`, events come out; the render thread only
+drains events with `try_iter` in `logic`/`ui`. The load itself is blocking (a 200K
+model can take minutes) but runs on that thread, so the UI stays responsive and
+the metrics poll is paused via `PollControl` during the load.
 
 ## How to run
 
@@ -116,20 +145,34 @@ IE_DASHBOARD_URL=http://127.0.0.1:8090 cargo run   # env override (--url wins)
 Flags: `--demo|-d`, `--url|-u URL`, `--interval|-i MS`. Env: `IE_DASHBOARD_URL`.
 A window is required: launch from the desktop (`DISPLAY`/`WAYLAND_DISPLAY` are set
 on this box). Verified here with `cargo build` / `cargo test` / `cargo clippy
---all-targets -- -D warnings` / `cargo fmt --check` — all green (43 tests).
+--all-targets -- -D warnings` / `cargo fmt --check` — all green (59 tests).
+
+## Loading/unloading from the UI
+
+1. Run `corral seed` once (from `../corral`) to discover engines and create the
+   configs, then start the dashboard. If the store is empty the pickers are empty;
+   use the **Refresh** button after seeding.
+2. Pick a config (it preselects its engine), press **Load** (or `l`). The panel
+   shows `loading — starting <config>…` with elapsed time while `corral` starts
+   engine → sidecar → proxy and waits for the health check.
+3. On success it shows `ready` and the live line flips to `up`; on failure the
+   `ControlError` is shown verbatim in red with the log tail monospace/scrollable.
+4. Press **Unload** (or `u`). A ready run asks "Unload `<config>`? This frees
+   VRAM" once; confirm to tear the stack down (proxy → sidecar → engine).
+
+Note: `--demo` only affects the *metrics* (synthetic, for viewing without a
+running engine); the control panel is always real and will genuinely start/stop
+engines via `corral`.
 
 ## Phase 2
 
-A second phase adds an engine/config control panel (pick an engine, pick a saved
-model config, **Load**/**Unload**, engines + configs stored in SQLite) built as a
-separate `corral` crate. This dashboard will then depend on it:
+Phase 2 (this panel) is implemented on top of the `corral` library:
 
 ```toml
 corral = { path = "../corral" }
 ```
 
-…and render the panel in the reserved footer, handing it a `PollControl` so it can
-pause polling during a load. That dependency is **not** added yet; no SQLite,
-`rusqlite`, or process-spawning code lives here. The seams are already in place:
-the footer area is separated, the data layer exposes `Snapshot` with no globals,
-and polling is cancellable/restartable via `PollControl`.
+The panel lives in `src/control/`: a pure, unit-tested state machine
+(`state.rs`), the control thread + channels (`thread.rs`, with its `Actions`
+trait so tests stub process actions against a temp DB), and the egui rendering
+(`panel.rs`). No SQLite/`rusqlite` or process-spawning code lives in this crate.

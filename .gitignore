@@ -1,0 +1,31 @@
+# Models and downloaded weights
+models/
+*.gguf
+*.safetensors
+
+# Runtime state and logs
+run/
+*.log
+__pycache__/
+
+# Nested engine checkouts (each has its own .git)
+llama.cpp/
+llama.cpp-prism/
+llama.cpp-sensenova/
+llama.cpp-kvstream/
+rdna4-amd-infer/
+
+# Local proxy and scratch
+claude-local/
+test/
+
+# Rust sidecar / dashboard build output
+sidecar/target/
+dashboard/target/
+corral/target/
+
+# Local research/notes and agent tooling (kept on disk, not published)
+LOCAL-LLM-REPORT.md
+AGENTS.md
+opencode.json
+HANDOVER*.md

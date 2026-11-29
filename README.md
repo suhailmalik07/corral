@@ -17,15 +17,18 @@ native dashboard.
 ## Quick start
 
 ```bash
-cargo build --release --manifest-path corral/Cargo.toml
-cargo build --release --manifest-path sidecar/Cargo.toml
+just install                                   # build + install the corral CLI (~/.local/bin)
 
-./corral/target/release/corral seed            # discover engines, create the four configs
-./corral/target/release/corral up inkling-200k # engine :18090 + sidecar :8090 + proxy :8091
-./corral/target/release/corral status
-./corral/target/release/corral code opencode   # or claude, pi
-./corral/target/release/corral down            # frees VRAM
+corral seed                                    # discover engines, create the four configs
+corral up inkling-200k                         # engine :18090 + sidecar :8090 + proxy :8091
+corral status
+corral code opencode                           # or claude, pi
+corral down                                    # frees VRAM
 ```
+
+`just` on its own lists every recipe (`build`, `test`, `lint`, `status`,
+`dashboard`, `demo`, `uninstall`). `BIN_DIR=/usr/local/bin just install`
+installs somewhere else.
 
 `corral logs` tails the current run logs; `corral settings` prints ports and
 flags (`--set KEY=VALUE` to change one, e.g. `use_sidecar=0` to run the engine

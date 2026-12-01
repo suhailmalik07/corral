@@ -73,10 +73,10 @@ cd dashboard && cargo run -- --demo
 Native `egui` window with a light/dark/system theme (`t` cycles, or
 `--theme light|dark|system`):
 
-- **Overview** — requests, output tok/s, TTFT and reasoning share with trend
-  sparklines; throughput chart (decode tok/s + req/min) with hover crosshair;
-  a guard banner whenever control tokens were stripped; the five newest
-  requests.
+- **Overview** — requests, rolling-average tok/s, TTFT and reasoning share with
+  trend sparklines; throughput chart (decode tok/s + req/min) with hover
+  crosshair; a guard banner whenever control tokens were stripped; the five
+  newest requests with prompt tokens, prefill rate and prefill time.
 - **Requests** — search, status filters, sortable columns, and a detail drawer
   with `Copy id`.
 - **Logs** — live tail of the engine / sidecar / proxy log, with follow.

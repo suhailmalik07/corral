@@ -68,6 +68,21 @@ impl RequestRecord {
     pub fn short_id(&self) -> String {
         self.id.chars().take(8).collect()
     }
+
+    /// Prompt-processing time in milliseconds.
+    ///
+    /// The sidecar reports time-to-first-token, which is the best available
+    /// proxy for prefill time: on a local engine it is dominated by prompt
+    /// processing. Returns `None` when no first token was observed.
+    pub fn prompt_ms(&self) -> Option<f64> {
+        (self.ttft_ms > 0.0).then_some(self.ttft_ms)
+    }
+
+    /// Prompt-processing rate in tokens/s (`prompt_tokens / prompt_ms`).
+    pub fn prompt_tps(&self) -> Option<f64> {
+        let secs = self.prompt_ms()? / 1000.0;
+        (self.prompt_tokens > 0 && secs > 0.0).then(|| self.prompt_tokens as f64 / secs)
+    }
 }
 
 /// Parse a `GET /requests` JSON array body (newest first).
@@ -215,6 +230,22 @@ mod tests {
     fn short_id_truncates_to_8() {
         let rec = parse_json(r#"[{"id":"ie-1a2b3c4d5e6f-7"}]"#).unwrap();
         assert_eq!(rec[0].short_id(), "ie-1a2b3");
+    }
+
+    #[test]
+    fn prompt_processing_derives_from_ttft() {
+        let recs = parse_json(
+            r#"[{"id":"a","ttft_ms":200,"prompt_tokens":2400},
+                {"id":"b","ttft_ms":0,"prompt_tokens":512},
+                {"id":"c","ttft_ms":100,"prompt_tokens":0}]"#,
+        )
+        .unwrap();
+        assert_eq!(recs[0].prompt_ms(), Some(200.0));
+        assert_eq!(recs[0].prompt_tps(), Some(12_000.0));
+        // No first token / no prompt tokens → unavailable, not a divide-by-zero.
+        assert_eq!(recs[1].prompt_ms(), None);
+        assert_eq!(recs[1].prompt_tps(), None);
+        assert_eq!(recs[2].prompt_tps(), None);
     }
 
     #[test]

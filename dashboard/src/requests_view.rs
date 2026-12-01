@@ -135,6 +135,7 @@ pub enum Column {
     Ms,
     Ttft,
     Tps,
+    Prompt,
     Tokens,
     Ret,
 }
@@ -176,11 +177,11 @@ impl TableLayout {
 
 /// Compute the fixed/flex table layout from the available card width.
 ///
-/// `time/status/ms/ttft/tok/s/tokens/ret` have base widths; `id` and `client`
-/// share the remaining space (id 55%, client 45%) up to 280/150px caps. The
-/// surplus after the caps is distributed over the numeric columns so the grid
-/// spans the card without a middle hole. When the flex space gets too small,
-/// `client` is dropped first, then `ret`.
+/// `time/status/ms/ttft/tok/s/prompt/tokens/ret` have base widths; `id` and
+/// `client` share the remaining space (id 55%, client 45%) up to 280/150px
+/// caps. The surplus after the caps is distributed over the numeric columns so
+/// the grid spans the card without a middle hole. As the card narrows, optional
+/// columns drop in order: `client`, then `prompt`, then `ret`.
 pub fn table_layout(available_width: f32) -> TableLayout {
     let available = available_width.max(120.0);
     let gutter = TABLE_GUTTER.min(available * 0.15);
@@ -193,20 +194,36 @@ pub fn table_layout(available_width: f32) -> TableLayout {
     let ttft_w = if compact { 56.0 } else { 64.0 };
     let tps_w = if compact { 52.0 } else { 60.0 };
     let tokens_w = if compact { 70.0 } else { 86.0 };
+    let prompt_w = if compact { 110.0 } else { 150.0 };
     let ret_w = if compact { 34.0 } else { 40.0 };
-    let fixed_with_ret = time_w + status_w + ms_w + ttft_w + tps_w + tokens_w + ret_w;
 
+    // Core columns are always present; `id` always gets at least `min_id`.
+    let core_fixed = time_w + status_w + ms_w + ttft_w + tps_w + tokens_w;
     let min_id = if compact { 48.0 } else { 140.0 };
     let min_client = if compact { 70.0 } else { 100.0 };
-    let flex_all = (content - fixed_with_ret).max(0.0);
-    let show_client = flex_all >= min_id + min_client;
-    let show_ret = show_client || flex_all >= min_id;
 
-    let fixed = if show_ret {
-        fixed_with_ret
-    } else {
-        fixed_with_ret - ret_w
+    // Keep the widest optional set that leaves room for the id column.
+    let fits = |client: bool, prompt: bool, ret: bool| {
+        let optional = if client { min_client } else { 0.0 }
+            + if prompt { prompt_w } else { 0.0 }
+            + if ret { ret_w } else { 0.0 };
+        core_fixed + optional + min_id <= content
     };
+    let mut show_client = true;
+    let mut show_prompt = true;
+    let mut show_ret = true;
+    if !fits(show_client, show_prompt, show_ret) {
+        show_client = false;
+        if !fits(show_client, show_prompt, show_ret) {
+            show_prompt = false;
+            if !fits(show_client, show_prompt, show_ret) {
+                show_ret = false;
+            }
+        }
+    }
+
+    let fixed =
+        core_fixed + if show_prompt { prompt_w } else { 0.0 } + if show_ret { ret_w } else { 0.0 };
     let flex = (content - fixed).max(0.0);
     // Cap id/client, then give the surplus to the numeric columns so the row
     // still spans the card instead of leaving a hole in the middle.
@@ -216,17 +233,19 @@ pub fn table_layout(available_width: f32) -> TableLayout {
         (flex.min(280.0), 0.0)
     };
     let surplus = (flex - id_w - client_w).max(0.0);
-    let numeric_count = if show_ret { 6.0 } else { 5.0 };
+    let numeric_count =
+        5.0 + if show_prompt { 1.0 } else { 0.0 } + if show_ret { 1.0 } else { 0.0 };
     let share = (surplus / numeric_count).floor();
     let remainder = surplus - share * numeric_count;
     let status_w = status_w + share;
     let ms_w = ms_w + share;
     let ttft_w = ttft_w + share;
     let tps_w = tps_w + share;
+    let prompt_w = prompt_w + share;
     let tokens_w = tokens_w + share + remainder;
     let ret_w = ret_w + if show_ret { share } else { 0.0 };
 
-    let mut columns = Vec::with_capacity(9);
+    let mut columns = Vec::with_capacity(10);
     columns.push(ColumnSpec {
         column: Column::Time,
         header: "time",
@@ -278,6 +297,15 @@ pub fn table_layout(available_width: f32) -> TableLayout {
         sort: Some(SortKey::Tps),
         numeric: true,
     });
+    if show_prompt {
+        columns.push(ColumnSpec {
+            column: Column::Prompt,
+            header: "prompt",
+            width: prompt_w,
+            sort: None,
+            numeric: true,
+        });
+    }
     columns.push(ColumnSpec {
         column: Column::Tokens,
         header: "tokens",
@@ -487,35 +515,50 @@ mod tests {
                 available
             );
             assert!(
-                layout.has(Column::Client),
-                "client should survive at {window}"
+                layout.has(Column::Prompt),
+                "prompt should survive at {window}"
             );
             assert!(layout.has(Column::Ret), "ret should survive at {window}");
             assert!(layout.width_of(Column::Id).unwrap() > 40.0);
             assert!(layout.width_of(Column::Id).unwrap() <= 280.01);
-            assert!(layout.width_of(Column::Client).unwrap() <= 150.01);
-            assert_eq!(layout.columns.len(), 9, "no spacer column");
+            if window >= 1400.0 {
+                assert!(
+                    layout.has(Column::Client),
+                    "client should survive at {window}"
+                );
+                assert!(layout.width_of(Column::Client).unwrap() <= 150.01);
+                assert_eq!(layout.columns.len(), 10, "no spacer column");
+            } else {
+                // At 1100px the prompt column is more valuable than client.
+                assert!(
+                    !layout.has(Column::Client),
+                    "client should make way for prompt at {window}"
+                );
+                assert_eq!(layout.columns.len(), 9, "no spacer column");
+            }
             if window == 1920.0 {
                 wide_status = layout.width_of(Column::Status).unwrap();
                 wide_tokens = layout.width_of(Column::Tokens).unwrap();
             }
         }
-        // The numeric block absorbs the surplus: ~177px per column at 1920.
+        // The numeric block absorbs the surplus: ~139px per column at 1920.
         let narrow = table_layout(main_width(1100.0));
         assert!(wide_status > narrow.width_of(Column::Status).unwrap());
         assert!(wide_tokens > narrow.width_of(Column::Tokens).unwrap());
-        assert!((wide_status - 177.0).abs() < 1.0);
-        assert!((wide_tokens - 201.0).abs() < 1.0);
+        assert!((wide_status - 139.0).abs() < 1.0);
+        assert!((wide_tokens - 166.0).abs() < 1.0);
     }
 
     #[test]
-    fn narrow_table_drops_client_then_ret() {
+    fn narrow_table_drops_client_then_prompt_then_ret() {
         let narrow = table_layout(400.0);
         assert!(!narrow.has(Column::Client));
+        assert!(!narrow.has(Column::Prompt));
         assert!(!narrow.has(Column::Ret));
         assert!(narrow.total_width() <= 400.01);
         let medium = table_layout(500.0);
         assert!(!medium.has(Column::Client));
+        assert!(!medium.has(Column::Prompt));
         assert!(medium.has(Column::Ret));
     }
 }

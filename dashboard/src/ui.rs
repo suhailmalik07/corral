@@ -823,6 +823,12 @@ impl CorralApp {
                 .rev()
                 .copied()
                 .collect();
+            // A rolling mean over the visible window keeps the KPI meaningful
+            // between bursts; the instantaneous counter delta is usually 0 while
+            // the engine is idle or has only just started emitting.
+            let tps_stats = spark_stats(&tps_samples);
+            let avg_tps = tps_stats.map(|(_, mean, _)| mean).or(t.decode_tps_mean);
+            let peak_tps = tps_stats.map(|(_, _, max)| max);
             let tiles = vec![
                 Tile {
                     label: "requests",
@@ -834,9 +840,12 @@ impl CorralApp {
                     samples: self.history.req_per_min.iter().copied().collect(),
                 },
                 Tile {
-                    label: "output tok/s",
-                    value: fmt_rate(snap.rates.completion_tps.or(t.decode_tps_mean)),
-                    sub: format!("mean {}", fmt_rate(t.decode_tps_mean)),
+                    label: "avg tok/s",
+                    value: fmt_rate(avg_tps),
+                    sub: match peak_tps {
+                        Some(v) => format!("peak {}", fmt_rate(Some(v))),
+                        None => format!("mean {}", fmt_rate(t.decode_tps_mean)),
+                    },
                     samples: tps_samples,
                 },
                 Tile {
@@ -1114,7 +1123,12 @@ impl CorralApp {
                         "decode",
                         &format!("{} tok/s", fmt_req_tps(rec.decode_tps)),
                     );
-                    detail_row(ui, "prompt", &fmt_count(rec.prompt_tokens));
+                    detail_row(ui, "prompt tok", &fmt_count(rec.prompt_tokens));
+                    detail_row(
+                        ui,
+                        "prompt t/s",
+                        &fmt_req_tps(rec.prompt_tps().unwrap_or(0.0)),
+                    );
                     detail_row(ui, "completion", &fmt_count(rec.completion_tokens));
                     detail_row(ui, "reasoning", &fmt_count(rec.reasoning_tokens));
                     detail_row(ui, "retries", &rec.retries.to_string());
@@ -1590,13 +1604,14 @@ fn throughput_card(ui: &mut egui::Ui, tps: &[f64], req: &[f64], interval: Durati
     });
 }
 
-const RECENT_COLS: [(&str, f32, bool); 6] = [
-    ("time", 0.16, false),
-    ("status", 0.16, false),
-    ("client", 0.28, false),
-    ("ms", 0.13, true),
-    ("tok/s", 0.13, true),
-    ("tokens", 0.14, true),
+const RECENT_COLS: [(&str, f32, bool); 7] = [
+    ("time", 0.13, false),
+    ("status", 0.13, false),
+    ("client", 0.17, false),
+    ("ms", 0.10, true),
+    ("tok/s", 0.10, true),
+    ("prompt", 0.27, true),
+    ("tokens", 0.10, true),
 ];
 
 fn recent_col_bounds(rect: Rect, index: usize) -> (f32, f32) {
@@ -1707,6 +1722,15 @@ fn recent_row(ui: &mut egui::Ui, rec: &RequestRecord) -> egui::Response {
                     Pos2::new(cell.right() - 10.0, cell.center().y),
                     Align2::RIGHT_CENTER,
                     fmt_req_tps(rec.decode_tps),
+                    FontId::monospace(11.0),
+                    T.text,
+                );
+            }
+            5 => {
+                cp.text(
+                    Pos2::new(cell.right() - 10.0, cell.center().y),
+                    Align2::RIGHT_CENTER,
+                    fit_to_width(&fmt_prompt_processed(rec), cell.width(), 11.0),
                     FontId::monospace(11.0),
                     T.text,
                 );
@@ -2526,6 +2550,15 @@ fn table_row(
                     T.text,
                 );
             }
+            requests_view::Column::Prompt => {
+                cp.text(
+                    pos,
+                    anchor,
+                    fit_to_width(&fmt_prompt_processed(rec), spec.width, 11.0),
+                    FontId::monospace(11.0),
+                    T.text,
+                );
+            }
             requests_view::Column::Tokens => {
                 cp.text(
                     pos,
@@ -2843,6 +2876,18 @@ fn fmt_req_tps(v: f64) -> String {
     }
 }
 
+/// Compact prompt-processing summary: `512 tok·2.4k/s·210ms` (tokens, prefill
+/// rate, prefill time). Missing values render as `—`.
+fn fmt_prompt_processed(rec: &RequestRecord) -> String {
+    let tokens = format!("{} tok", fmt_count(rec.prompt_tokens));
+    let rate = match rec.prompt_tps() {
+        Some(v) if v >= 1_000.0 => format!("{:.1}k/s", v / 1_000.0),
+        Some(v) => format!("{v:.0}/s"),
+        None => "—".to_string(),
+    };
+    format!("{tokens}·{rate}·{}", fmt_req_ms(rec.ttft_ms))
+}
+
 fn fmt_axis(v: f64) -> String {
     if v < 10.0 {
         format!("{v:.1}")
@@ -3112,9 +3157,9 @@ mod tests {
                 samples: vec![1.0, 2.0],
             },
             Tile {
-                label: "output tok/s",
+                label: "avg tok/s",
                 value: "104".into(),
-                sub: "mean 104".into(),
+                sub: "peak 140".into(),
                 samples: vec![1.0, 2.0],
             },
             Tile {
@@ -3289,6 +3334,17 @@ mod tests {
         assert_eq!(fmt_axis(0.0), "0.0");
         assert_eq!(fmt_axis(4.5), "4.5");
         assert_eq!(fmt_axis(104.0), "104");
+    }
+
+    #[test]
+    fn prompt_processed_shows_tokens_rate_and_time() {
+        let recs = corral_dashboard::model::parse_requests(
+            r#"[{"id":"a","ttft_ms":200,"prompt_tokens":2400},
+                {"id":"b","ttft_ms":0,"prompt_tokens":512}]"#,
+        )
+        .expect("fixture");
+        assert_eq!(fmt_prompt_processed(&recs[0]), "2.4k tok·12.0k/s·200ms");
+        assert_eq!(fmt_prompt_processed(&recs[1]), "512 tok·—·—");
     }
 
     fn collect_shape_colors(shape: &egui::Shape, out: &mut Vec<Color32>) {

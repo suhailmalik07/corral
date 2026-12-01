@@ -97,23 +97,29 @@ shadow, 20px outer margin), pill controls and one emerald accent (`#10B981`).
    port, loaded config. `Recent runs`: last 4 (`HH:MM kind status`).
 3. **Main area** — segmented pill tabs (`Overview`, `Requests`, `Logs`) on an
    inset track, a 22px page heading, then:
-   - **Overview** — four KPI tiles (requests, output tok/s, TTFT, reasoning
-     share; 30px value, muted sub, 28px sparkline), a throughput card whose plot
-     grows from 190px to 266px with the viewport (≈300px card at 1040p, ≈340px
-     at 812p content height), a compact stat strip (prompt/completion tokens,
+   - **Overview** — four KPI tiles (requests, avg tok/s, TTFT, reasoning
+     share; 30px value, muted sub, 28px sparkline). `avg tok/s` is the rolling
+     mean of the visible throughput window (with the window peak as its sub), so
+     a short or finished burst still shows a value instead of a momentary 0. A
+     throughput card whose plot grows from 190px to 266px with the viewport
+     (≈300px card at 1040p, ≈340px at 812p content height), a compact stat strip
+     (prompt/completion tokens,
      stripped tags, retries, request mean), an info banner when control tokens
      were stripped, and a **Recent requests** card (time, status, client, ms,
-     tok/s, tokens) with `View all →`. It shows 3–5 whole rows fitting the card
+     tok/s, prompt, tokens) with `View all →`. The `prompt` cell packs prompt
+     tokens, prefill rate and prefill time (`512 tok·2.4k/s·210ms`), using TTFT
+     as the prefill-time proxy. It shows 3–5 whole rows fitting the card
      (never a half row); when truncated it adds `+N more in Requests →`. The
      chart caption and x ticks derive from the actual history span
      (`-30s, -20s, -10s, now`).
    - **Requests** — pill search (id/client/status), status filter chips with
-     counts, clickable `time|ms|ttft|tok/s|tokens` headers, fixed-width numeric
-     columns right-aligned against a 20px gutter, capped id/client columns
+     counts, clickable `time|ms|ttft|tok/s|tokens` headers, a `prompt` column
+     (`tokens·t/s·ms`), fixed-width numeric columns right-aligned against a
+     20px gutter, capped id/client columns
      (id ≤280, client ≤150; 55/45 flex below the caps) with the surplus as a
      middle spacer, 44px rows with hover/selection, and a 320px detail drawer.
-     `client` drops first, then `ret`, when narrow; long ids ellipsise with the
-     full id in the hover tooltip.
+     `client` drops first, then `prompt`, then `ret`, when narrow; long ids
+     ellipsise with the full id in the hover tooltip.
    - **Logs** — kind chips (engine/sidecar/proxy), `Follow` toggle, refresh, and
      an 11px mono tail of the active run's log on an inset surface. The control
      thread reads at most 256 KB per request and the UI keeps only one request
